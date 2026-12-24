@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from conftest import summary_line
-from scguard.checks import CHECK_IDS
+from scguard.checks import CHECK_COMMAND_IDS
 from scguard.cli import main
 
 OBS = "integrity.obs_index_unique"
@@ -141,7 +141,7 @@ def test_no_integrity_section_is_skipped_not_passed(write_h5ad, write_contract, 
         ["check", str(write_h5ad()), "--contract", str(write_contract({"version": 1}))], capsys
     )
     assert code == 0
-    assert out.count("SKIP") == len(CHECK_IDS)
+    assert out.count("SKIP") == len(CHECK_COMMAND_IDS)
     assert "PASS" not in out
     assert summary_line() in out
     assert "no `integrity:` section" in out
@@ -175,7 +175,7 @@ def test_json_envelope_exit_code_matches_the_returned_code(write_h5ad, write_con
     assert code == 1
     assert payload["exit_code"] == 1
     assert payload["target"] == str(target)
-    assert sum(payload["counts"].values()) == len(payload["checks"]) == len(CHECK_IDS)
+    assert sum(payload["counts"].values()) == len(payload["checks"]) == len(CHECK_COMMAND_IDS)
     failing = next(check for check in payload["checks"] if check["status"] == "fail")
     assert failing["id"] == OBS
     assert failing["details"]["duplicated_labels"] == ["cell_0"]

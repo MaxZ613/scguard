@@ -27,7 +27,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sparse
 
-from scguard.checks import CHECK_IDS, integrity, run_checks
+from scguard.checks import CHECK_COMMAND_IDS, CHECK_IDS, integrity, run_checks
 from scguard.contract import parse_contract
 from scguard.results import Status
 
@@ -767,7 +767,7 @@ def test_all_four_checks_run_together() -> None:
     assert {result.status for result in results} == {Status.PASS}
 
     everything = run_checks(adata, contract)
-    assert len(everything) == len(CHECK_IDS)
+    assert len(everything) == len(CHECK_COMMAND_IDS)
     assert set(NEW_CHECKS) <= {result.id for result in everything}
 
 
@@ -1145,7 +1145,7 @@ def test_orientation_is_registered_and_runs_with_the_rest() -> None:
     """
     assert CHECK_IDS.count(ORIENTATION) == 1
     results = run_checks(make(), contract_of({"check_orientation": True}))
-    assert {result.id for result in results} == set(CHECK_IDS)
+    assert {result.id for result in results} == set(CHECK_COMMAND_IDS)
     assert next(r for r in results if r.id == ORIENTATION).status is Status.PASS
 
 

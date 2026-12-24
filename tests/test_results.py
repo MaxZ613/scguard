@@ -7,7 +7,7 @@ import json
 import pytest
 
 from scguard import __version__
-from scguard.checks import CHECK_IDS, DEFAULT_CHECKS
+from scguard.checks import CHECK_COMMAND_IDS, CHECK_IDS, DEFAULT_CHECKS
 from scguard.results import (
     EXIT_FAIL,
     EXIT_OK,
@@ -204,11 +204,39 @@ def test_registry_ids_match_the_checks_that_exist():
     # Append-only: the two ids stage 1 shipped keep their place at the front for good, because
     # users pin `severity:` entries and CI filters to them.
     assert CHECK_IDS[:2] == (OBS, VAR)
-    assert len(DEFAULT_CHECKS) == len(CHECK_IDS)
+    assert len(DEFAULT_CHECKS) == len(CHECK_COMMAND_IDS)
 
 
 def test_registry_ids_are_unique():
     assert len(set(CHECK_IDS)) == len(CHECK_IDS)
+
+
+def test_the_severity_surface_covers_both_commands_and_the_two_sets_stay_apart():
+    """`CHECK_IDS` is every id; `CHECK_COMMAND_IDS` is only what `scguard check` produces.
+
+    Keeping them one tuple is what made the `diff` ids unregisterable: `run_checks` demands that
+    every id in the tuple it guards against has actually run, so adding a `diff.*` id to the
+    severity surface made every `scguard check` raise `CheckRegistryError`. A user pinning
+    `severity: {diff.density: warn}` is naming a real check, so the surface has to hold it while
+    the completeness guard must not.
+    """
+    from scguard.checks.diff import DIFF_CHECK_IDS
+
+    assert CHECK_IDS == CHECK_COMMAND_IDS + DIFF_CHECK_IDS
+    assert not set(CHECK_COMMAND_IDS) & set(DIFF_CHECK_IDS)
+    # The halves are each other's complement: nothing belongs to neither.
+    assert set(CHECK_IDS) == set(CHECK_COMMAND_IDS) | set(DIFF_CHECK_IDS)
+
+
+def test_every_diff_id_is_pinnable_in_a_contract():
+    """The whole point of the split: a `diff.*` severity override parses instead of erroring."""
+    from scguard.checks.diff import DIFF_CHECK_IDS
+    from scguard.contract import parse_contract
+
+    contract = parse_contract({"version": 1, "severity": {check_id: "warn" for check_id in DIFF_CHECK_IDS}})
+    assert {check_id: contract.severity[check_id] for check_id in DIFF_CHECK_IDS} == dict.fromkeys(
+        DIFF_CHECK_IDS, "warn"
+    )
 
 
 def test_every_registered_check_reports_its_registered_id(build_adata):
@@ -218,7 +246,7 @@ def test_every_registered_check_reports_its_registered_id(build_adata):
 
     contract = parse_contract({"version": 1, "integrity": {"require_unique_obs_index": True}})
     produced = [item.id for item in run_checks(build_adata(), contract)]
-    assert sorted(produced) == sorted(CHECK_IDS)
+    assert sorted(produced) == sorted(CHECK_COMMAND_IDS)
 
 
 def test_all_four_statuses_are_reachable_from_real_checks(build_adata):

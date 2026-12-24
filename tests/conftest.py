@@ -31,13 +31,13 @@ def summary_line(*, failed: int = 0, warned: int = 0, passed: int = 0) -> str:
     2a registered four checks; patching the numbers by hand would have made them pass again without
     anyone seeing which had changed for the wrong reason.
     """
-    from scguard.checks import CHECK_IDS
+    from scguard.checks import CHECK_COMMAND_IDS
 
     accounted = failed + warned + passed
-    assert accounted <= len(CHECK_IDS), (
-        f"{accounted} verdicts asked for, but only {len(CHECK_IDS)} checks are registered"
+    assert accounted <= len(CHECK_COMMAND_IDS), (
+        f"{accounted} verdicts asked for, but only {len(CHECK_COMMAND_IDS)} checks are registered"
     )
-    return f"{failed} failed, {warned} warned, {passed} passed, {len(CHECK_IDS) - accounted} skipped"
+    return f"{failed} failed, {warned} warned, {passed} passed, {len(CHECK_COMMAND_IDS) - accounted} skipped"
 
 
 def make_adata(

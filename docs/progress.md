@@ -7,8 +7,8 @@ anything else is not a state the reader knows. Format: `<the dashboard's convent
 ```progress
 stage: 4
 step_id: stage4-diff
-step: the diff command -- cell and gene retention, protected layers, density
-state: building
+step: the diff command -- retention, protected layers, density, column-sum conservation
+state: reviewing
 updated: 2026-12-24
 ```
 
@@ -27,5 +27,5 @@ See [plan.md](plan.md) for the full v1 plan.
 | 2a-orientation | the genes x cells check | done |
 | 2b | `checks/representation.py` | done |
 | 3 | `checks/split.py` | done |
-| 4 | `checks/diff.py` + `diff` CLI | planned |
+| 4 | `checks/diff.py` + `diff` CLI | reviewing |
 | 5 | README examples, sample contract, offline packaging check | planned |

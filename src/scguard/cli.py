@@ -161,7 +161,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     if args.as_json:
         output = render_json(build_envelope(target, results, exit_code=code))
     else:
-        output = render_human(target, results, strict=args.strict)
+        output = render_human(target, results, strict=args.strict, verb="diff")
     _write_out(output)
     return code
 

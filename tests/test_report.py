@@ -20,6 +20,19 @@ def results() -> list[CheckResult]:
     ]
 
 
+def test_the_header_names_the_subcommand_that_produced_the_results():
+    """A `diff` run must not head its output `scguard check`.
+
+    The verb was hardcoded while `check` was the only subcommand. A header that misdescribes
+    what was measured is this tool's own bug class: confident, well-formed, and about something
+    other than what the reader asked.
+    """
+    assert render_human("f.h5ad", results()).startswith("scguard check f.h5ad")
+    assert render_human("pre.h5ad -> post.h5ad", results(), verb="diff").startswith(
+        "scguard diff pre.h5ad -> post.h5ad"
+    )
+
+
 def test_human_summary_names_every_check_and_its_message():
     text = render_human("f.h5ad", results())
     assert "f.h5ad" in text

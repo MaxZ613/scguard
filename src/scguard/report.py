@@ -21,11 +21,23 @@ STATUS_LABELS: Mapping[Status, str] = {
 }
 
 
-def render_human(target: object, results: Iterable[CheckResult], *, strict: bool = False) -> str:
-    """The default short summary. Always ends with a newline."""
+def render_human(
+    target: object,
+    results: Iterable[CheckResult],
+    *,
+    strict: bool = False,
+    verb: str = "check",
+) -> str:
+    """The default short summary. Always ends with a newline.
+
+    `verb` names the subcommand that produced these results, so the header echoes the command
+    the reader actually ran. It was hardcoded to `check` while `check` was the only subcommand,
+    which made a `diff` run claim to be a check -- a header that misdescribes what was measured
+    is the tool's own version of the bug it exists to catch.
+    """
     ordered = by_id(results)
     counts = count_statuses(ordered)
-    lines = [f"scguard check {target}", ""]
+    lines = [f"scguard {verb} {target}", ""]
 
     if not ordered:
         lines.append("  no checks ran")

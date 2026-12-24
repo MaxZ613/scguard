@@ -331,6 +331,39 @@ fact the record carries. The honest passing case is measured too, so the checks 
 strict: a 200-of-300 QC filter gives retention `0.6667`, gene retention `1.0000` and a density drop
 of `0.0005`, and passes the defaults.
 
+### What stage 4 settled (2026-12-24)
+
+**Column-sum conservation is the check the brief lost, and the only one that sees a pseudobulk
+bug.** docs/plan.md already assigned it to this stage and called it the strongest check in the
+tool; the brief I wrote listed four checks and dropped it. Measured on my own fixtures (300 cells,
+2000 genes, 10 donors) against three posts -- a correct `sum`, a `mean` where a sum was meant, and
+a double count -- the other four checks produce **identical** output in all three cases:
+`cell_retention` PASS 1.0000, `gene_retention` PASS 1.0000, `protected_layers` SKIPPED, `density`
+WARN 0.3933 -> 1.0000, and no failure anywhere. `diff.counts_conserved` is the only check that
+separates them. The gap is structural, not a threshold: under a declared aggregation no cell is
+shared, so `protected_layers` correctly stands down, and the aggregation is then judged by nothing.
+
+**Two limits, written down because a check that is silent about its blind spot is the thing this
+tool exists to catch.**
+
+1. *A rearrangement balanced on both axes is invisible.* Row sums miss anything that moves values
+   rather than scales them: a within-row permutation, counts moved between genes, two swapped gene
+   columns all passed three row-wise reductions. Per-column sums close all four. What survives both
+   is a rearrangement that leaves every row sum *and* every column sum intact -- a transposition of
+   a 2x2 block, say. It is pinned as a test that asserts the blind spot rather than hiding it.
+2. *Conservation is only as good as `protected_layers`.* It compares the layers the contract
+   declares, not `X`. A pseudobulk that writes its sums to `X` and declares no protected layer is
+   conserved by nothing, and the check reports `skipped`, not `pass` -- correctly, but a user who
+   never declares a layer gets no conservation check at all. The contract's `diff:` section is
+   where that is fixed, by a user who knows which layer carries the counts.
+
+**The registry had to split in two.** `CHECK_IDS` was both the severity surface and the set
+`run_checks` demands have run, which made the diff ids unregisterable: adding them so a user could
+write `severity: {diff.density: warn}` made every `scguard check` raise `CheckRegistryError:
+registered check did not run`. `CHECK_COMMAND_IDS` is now what `scguard check` produces and what
+the completeness guard holds itself to; `CHECK_IDS` is every id in the tool and stays the severity
+surface. One contract is written for both commands, so the surface must cover both.
+
 ## Out of scope for v1
 
 Portal/ontology curation schemas; biological correctness; plots and HTML reports; a plugin
