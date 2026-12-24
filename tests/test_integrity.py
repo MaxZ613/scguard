@@ -1346,3 +1346,45 @@ def test_two_thirds_of_ten_is_seven(n_barcodes: int, reason: str) -> None:
     result = orient(make_labelled(names, CRYPTIC_VAR))
     assert result.details["obs"]["n_sampled"] == 10
     assert result.details["reason"] == reason
+
+
+# --- the shared reading: one question, one answer -----------------------------------------------
+#
+# Stage 5 lifted this check's judgement into `integrity.read_orientation` so that
+# `diff.orientation_plausible` could ask the same question of each file of a pair instead of
+# growing a second heuristic. Nothing above this line changed, and nothing above it was edited --
+# that is the point, and the tests above are the evidence. These two hold the seam itself.
+
+
+@pytest.mark.parametrize(
+    ("obs_names", "var_names"),
+    [
+        (barcodes(12), ensembl(15)),
+        (ensembl(12), barcodes(15)),
+        (CRYPTIC_OBS, CRYPTIC_VAR),
+        (barcodes(12), CRYPTIC_VAR),
+    ],
+)
+def test_the_record_says_exactly_what_the_shared_reading_said(obs_names: Any, var_names: Any) -> None:
+    """The `CheckResult` adds a contract gate, a message and an id -- never a second opinion."""
+    adata = make_labelled(obs_names, var_names)
+    reading = integrity.read_orientation(adata)
+    result = orient(adata)
+
+    assert result.status is reading.status
+    assert result.details["reason"] == reading.reason
+    assert result.details["obs"] == reading.obs
+    assert result.details["var"] == reading.var
+
+
+def test_the_shared_reading_takes_no_contract_and_returns_no_record() -> None:
+    """It is deliberately smaller than a check: no gate, no id, no message, no printing. Two
+    callers gate it two different ways (see `diff.orientation_plausible`'s docstring), so the
+    gating cannot live in here."""
+    reading = integrity.read_orientation(make_labelled(barcodes(12), ensembl(15)))
+
+    assert reading.status is Status.PASS
+    assert reading.reason == "cells_x_genes"
+    assert not hasattr(reading, "id")
+    assert not hasattr(reading, "message")
+    assert set(reading._fields) == {"status", "reason", "obs", "var"}

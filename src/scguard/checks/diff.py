@@ -8,6 +8,21 @@ difference -- `diff.obs_aggregated_by` -- and every check here is told by it.
 **The convention each check assumes, and how it establishes it** (docs/plan.md, "Assumed
 conventions"):
 
+* `diff.orientation_plausible` assumes nothing, and it is the only check here not gated by the
+  contract. Every other check reads `obs` as cells and `var` as genes; anndata writes a
+  genes-by-cells file without a murmur, and on a *consistently transposed pair* the two retention
+  checks then measure the wrong axis against the wrong bound and come back green. Measured, on a
+  step that really lost two thirds of its cells: `cell retention 1.0000` over the gene axis, and
+  the true `0.3333` arriving as a gene retention against the ten-times-lower gene floor, for an
+  exit code of 0. (Two of that run's greens were *true*: `diff.density` and
+  `diff.protected_layers` are invariant under a consistent transposition, because both intersect
+  the two axes and compare the same entries either way round. `diff.counts_conserved` was saved
+  by nothing principled -- `adata.T` moves the aggregation key off `obs`, so the lookup fails.)
+  This check reads each file's identifiers -- through the *same* `integrity.read_orientation`
+  that `scguard check` uses, never a second heuristic for one question -- and reports whether
+  that convention holds. It **reports** the precondition; it does not enforce it on the other
+  five, which still publish their own verdicts beside it. See its docstring, and the open
+  question in docs/briefs/stage5-diff-orientation-report.md.
 * `diff.cell_retention` assumes that post's `obs` ids are drawn from the same universe as pre's.
   It establishes which universe that is from the contract, never from the shapes: with
   `obs_aggregated_by` unset the universe is `pre.obs_names`, and with it set the universe is the
@@ -64,12 +79,14 @@ import numpy as np
 import scipy.sparse as sparse
 
 from scguard import matrix
+from scguard.checks import integrity
 from scguard.results import CheckResult, Status
 from scguard.values import MAX_NAMED_VALUES, as_real, column_values, named_values
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from scguard.contract import Contract
 
+ORIENTATION = "diff.orientation_plausible"
 CELL_RETENTION = "diff.cell_retention"
 GENE_RETENTION = "diff.gene_retention"
 PROTECTED_LAYERS = "diff.protected_layers"
@@ -85,6 +102,8 @@ DIFF_CHECK_IDS: tuple[str, ...] = (
     PROTECTED_LAYERS,
     DENSITY,
     COUNTS_CONSERVED,
+    # Appended by stage 5, at the end, because that is the operation this surface permits.
+    ORIENTATION,
 )
 
 #: Relative tolerance for calling two sums equal.
@@ -279,13 +298,14 @@ def _obs_universe(
         # The same key on the other axis is the one cause worth naming: recommending the key the
         # user already set helps nobody, and a file stored genes x cells puts the cell metadata in
         # `var` (docs/plan.md, convention C -- "the quietest of the lot"). One clause, no
-        # heuristic: `integrity.orientation_plausible` under `scguard check` is where a transposed
-        # file is a verdict, and this check does not render one.
+        # heuristic: `diff.orientation_plausible` is where a transposed file is a verdict, and
+        # this check does not render one of its own.
         on_var = value in _frame_columns(getattr(pre, "var", None))
         wrong_axis = (
             "; it *is* a column of the pre file's `var`, so the two axes may be the other way "
             "round -- a file stored genes x cells carries its cell metadata in `var`, and "
-            "`integrity.orientation_plausible` under `scguard check` is where that is a verdict"
+            "`diff.orientation_plausible` in this run -- and `integrity.orientation_plausible` "
+            "under `scguard check` -- is where that is a verdict"
             if on_var
             else ""
         )
@@ -311,6 +331,206 @@ def _obs_universe(
 
 
 # ----------------------------------------------------------------------- retention checks
+
+
+# --------------------------------------------------------- the precondition the rest rest on
+
+#: How each side of the pair is described, keyed by the reason `integrity.read_orientation`
+#: returned. Every reason in `integrity`'s decision table has an entry here, plus the
+#: `internal_error` that only a raising index produces; a test holds that list and this one
+#: together, so appending a reason there cannot leave a raw code in a user's message.
+_SIDE_PHRASE: dict[str, str] = {
+    "cells_x_genes": "reads as stored cells x genes",
+    "obs_is_cells_var_unknown": "reads as stored cells x genes, on obs alone",
+    "var_is_genes_obs_unknown": "reads as stored cells x genes, on var alone",
+    "axes_swapped": "is stored genes x cells -- its obs carries gene identifiers and its var cell ones",
+    "obs_carries_gene_identifiers": "carries gene identifiers on obs, whatever var holds",
+    "var_carries_cell_identifiers": "carries cell identifiers on var, whatever obs holds",
+    "indeterminate": "could not be read either way",
+    "conflicting_evidence": "carries contradictory evidence about which axis is which",
+    "internal_error": "could not be read at all: its labels raised",
+}
+
+#: The pair's verdict is the worse of the two files': a comparison is no more trustworthy than
+#: its least trustworthy side. Index into this, never a comparison of the enum's strings.
+_SEVERITY_ORDER: tuple[Status, ...] = (Status.PASS, Status.WARN, Status.FAIL)
+
+#: What the worst status is called in a reason code, so the code says which of the two cases it
+#: is without a consumer parsing the message. Append-only, like every other reason here.
+_SEVERITY_WORD: dict[Status, str] = {Status.FAIL: "transposed", Status.WARN: "unestablished"}
+
+#: The advice each verdict ends with. Said, never done -- plan.md forbids auto-fixing and
+#: forbids writing to either file. A `warn` gets different advice from a `fail` on purpose:
+#: nothing established that such a file is transposed, so telling its owner to transpose it
+#: would be the confident wrong instruction this check exists to prevent.
+_FAIL_REMEDY = "transpose {pronoun} (`adata.T`) before writing, or run `scguard check` on each file first"
+_WARN_REMEDY = (
+    "give the axes identifiers this can tell apart, or run `scguard check` on each file to see "
+    "the same evidence against the file on its own"
+)
+
+
+def _side_reading(adata: Any) -> integrity.OrientationReading:
+    """One file's reading, with a raising index turned into a `warn`-shaped one.
+
+    A file whose labels cannot be read is not a file whose orientation is fine: it comes back
+    as the same `warn` an indeterminate axis does, carrying the error in place of evidence.
+    """
+    try:
+        return integrity.read_orientation(adata)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        empty = {"reading": "unknown", "error": error}
+        return integrity.OrientationReading(Status.WARN, "internal_error", dict(empty), dict(empty))
+
+
+def _side_clause(name: str, adata: Any, reading: integrity.OrientationReading) -> str:
+    """`pre is stored genes x cells ... (obs: ...; var: ...)` -- the evidence, never the shape."""
+    clause = f"{name} {_SIDE_PHRASE[reading.reason]}"
+    if reading.reason == "internal_error":
+        return f"{clause} ({reading.obs['error']})"
+    obs = integrity.orientation_evidence_phrase(reading.obs)
+    var = integrity.orientation_evidence_phrase(reading.var)
+    rows, cols = adata.shape
+    # The shape is printed last and labelled, so a reader can see it was context and not the reason.
+    return f"{clause} (obs: {obs}; var: {var}; shape {rows} x {cols}, not used as evidence)"
+
+
+def _side_details(reading: integrity.OrientationReading) -> dict[str, Any]:
+    return {
+        "status": reading.status,
+        "reason": reading.reason,
+        "obs_reading": reading.obs.get("reading"),
+        "var_reading": reading.var.get("reading"),
+        "obs": reading.obs,
+        "var": reading.var,
+    }
+
+
+def check_orientation_plausible(pre: Any, post: Any, contract: Contract) -> CheckResult:
+    """`diff.orientation_plausible` -- are these two files the kind of thing `diff` compares?
+
+    **What it establishes.** That each file, read on its own identifiers, is stored cells x
+    genes: `obs` is cells, `var` is genes. Every other check in this module measures one of
+    those axes against a bound written for it, and anndata will write a genes-by-cells file
+    without complaining, so until this is settled a `diff.cell_retention` of `1.0000` may be a
+    statement about genes. The judgement is `integrity.read_orientation`, the same function
+    `integrity.orientation_plausible` reports under `scguard check` -- one question, one
+    answer, and a second heuristic here would be the very bug this package exists to catch.
+
+    **The verdict is the worse of the two files'**, because a comparison is no more trustworthy
+    than its least trustworthy side:
+
+    * both read as cells x genes -> `pass`;
+    * either reads as transposed -> `fail`, naming the side and the remedy. Not a `warn`: the
+      five checks that follow cannot measure what they claim on that pair, and the plan's rule
+      is that a check which cannot measure what it claims does not pass;
+    * otherwise -> `warn`, which is what `integrity.orientation_plausible` reports for a file it
+      cannot read ("a file whose orientation cannot be read never comes back `pass`"). A pair is
+      not grounds to soften that: two unreadable files are two unestablished preconditions.
+
+    **It is deliberately not behind a contract key,** the only check in this module that is not.
+    Every other one judges against a number the user must choose, and an absent number is
+    honestly `skipped`. There is no number to choose here, and nothing a contract can say makes
+    a transposed pair comparable -- so a key would be a precondition the user has to remember to
+    switch on, which is the same silent-pass shape this check exists to remove. The cost of
+    always running it is nothing: no matrix is read, in memory or backed.
+
+    **What it does not establish**, in the house style of the module's other limits:
+
+    * *Not that the two files are comparable.* Two upright files can still be incommensurable --
+      post's rows may be groups, or drawn from another experiment entirely. Which universe
+      post's ids belong to is `diff.cell_retention`'s question, settled from the contract.
+    * *Not that a `pass` is right.* It reads identifiers and column names, never the matrix, so
+      the residue docs/plan.md records for `integrity.orientation_plausible` is inherited whole:
+      a guide-capture matrix stored features x cells passes confidently, because 20-nt
+      protospacers read as barcodes and plate wells as symbols. Only a biological claim
+      separates those, and plan.md puts biological claims out of scope.
+    * *Not that the layers agree with `X`.* It judges each file's `obs`/`var` as a whole.
+      anndata requires every layer to match `X`'s shape, so on a square matrix a layer stored
+      the other way round would satisfy that and nothing here would see it.
+    * *Not that the step was sound.* A `pass` says the following verdicts are about the axes
+      they name. What those verdicts then are is the other five checks' business.
+    * *Not -- and this is the gap that matters -- that the other five withhold their verdicts
+      when this one fails.* They do not. On a transposed pair the run exits 1 and this record
+      says why, but `diff.cell_retention` still reports `pass` with a number measured over
+      genes, and an id is a surface a CI job can filter to. docs/plan.md's rule is that a check
+      establishes its own precondition *before it reports a verdict*, and five checks here still
+      do not. Closing that means those five reporting `warn` rather than `pass` when this
+      reading does not come back `pass` -- a change to what five existing ids report, which is
+      the planner's call and not this check's. It is written up as the first open question of
+      docs/briefs/stage5-diff-orientation-report.md.
+
+    **One contract, two commands, one asymmetry to know.** `integrity.check_orientation: false`
+    turns the per-file check off under `scguard check`; it does not turn this one off, because it
+    is an `integrity:` key and this is a `diff:` check, and because what it switches off there is
+    a verdict about one file rather than the ground the next five verdicts stand on. A user who
+    means to silence this one pins `severity: {diff.orientation_plausible: warn}` -- and should
+    read the note on that in the report before doing so. Also raised for the planner.
+    """
+    check_id = ORIENTATION
+    try:
+        return _orientation_verdict(pre, post)
+    except Exception as exc:  # one record per id, always -- a check that returns nothing is green
+        return CheckResult(
+            check_id,
+            Status.WARN,
+            f"orientation could not be read: {type(exc).__name__}: {exc}",
+            {"reason": "internal_error", "error": f"{type(exc).__name__}: {exc}"},
+        )
+
+
+def _orientation_verdict(pre: Any, post: Any) -> CheckResult:
+    """The body of `check_orientation_plausible`, so one `try` covers all of it.
+
+    `_side_reading` guards `read_orientation`, but `_side_clause` then reads `.shape` and renders
+    the evidence; a file that raises there used to escape the check entirely and exit 2.
+    """
+    check_id = ORIENTATION
+    sides = (("pre", pre, _side_reading(pre)), ("post", post, _side_reading(post)))
+    status = max((reading.status for _, _, reading in sides), key=_SEVERITY_ORDER.index)
+    affected = [name for name, _, reading in sides if reading.status is status]
+
+    clauses = "; ".join(_side_clause(name, adata, reading) for name, adata, reading in sides)
+    details: dict[str, Any] = {
+        "shape_is_context_only": True,
+        "pre": _side_details(sides[0][2]),
+        "post": _side_details(sides[1][2]),
+    }
+
+    if status is Status.PASS:
+        details["reason"] = "both_cells_x_genes"
+        return CheckResult(
+            check_id,
+            status,
+            f"both files read as stored cells x genes, so every axis the other checks measure is "
+            f"the axis they name: {clauses}",
+            details,
+        )
+
+    both = len(affected) == 2
+    details["reason"] = ("both" if both else affected[0]) + f"_{_SEVERITY_WORD[status]}"
+    which = "both files" if both else f"the {affected[0]} file"
+    if status is Status.FAIL:
+        # "any verdict ... that is about" and not "every other verdict": with no `diff:` section
+        # the other five are `skipped` and nothing compared anything, and a message that asserts
+        # otherwise is the same confident overstatement this check exists to remove. The wording
+        # also has to hold for the one-axis readings (`obs_carries_gene_identifiers`), where
+        # "stored genes x cells" would be more than the evidence showed; each side's own clause
+        # says which of the two it was.
+        subject = "neither file reads" if both else f"the {affected[0]} file does not read"
+        message = (
+            f"{subject} as stored cells x genes, so any verdict "
+            f"in this run about the cell axis is about the gene axis and the other way round: "
+            f"{clauses}; " + _FAIL_REMEDY.format(pronoun="them" if both else "it")
+        )
+    else:
+        message = (
+            f"the orientation of {which} could not be established, so this is not a pass: until it "
+            f"is, every cell-axis verdict in this run may be a statement about genes, and every "
+            f"gene-axis one about cells: {clauses}; {_WARN_REMEDY}"
+        )
+    return CheckResult(check_id, status, message, details)
 
 
 def check_cell_retention(pre: Any, post: Any, contract: Contract) -> CheckResult:
@@ -1716,6 +1936,10 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
 
 #: The checks `scguard diff` runs. Order here is irrelevant: output is sorted by id.
 DIFF_CHECKS: tuple[Callable[[Any, Any, Contract], CheckResult], ...] = (
+    # First, not last: it reads no matrix, so learning a pair is transposed costs nothing, while
+    # `density` and `protected_layers` touch every retained entry. Execution order only -- the
+    # report sorts by id, and `DIFF_CHECK_IDS` keeps the append that the surface permits.
+    check_orientation_plausible,
     check_cell_retention,
     check_gene_retention,
     check_protected_layers,
@@ -1763,12 +1987,14 @@ __all__ = [
     "DIFF_CHECKS",
     "DIFF_CHECK_IDS",
     "GENE_RETENTION",
+    "ORIENTATION",
     "PROTECTED_LAYERS",
     "VALUE_RTOL",
     "check_cell_retention",
     "check_counts_conserved",
     "check_density",
     "check_gene_retention",
+    "check_orientation_plausible",
     "check_protected_layers",
     "run_diff_checks",
 ]
