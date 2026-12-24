@@ -4,10 +4,10 @@ Mission Control reads the first `progress` block below. Keep it current: update 
 review, finishes or is blocked. Format: `<the dashboard's conventions doc>`, section 1.
 
 ```progress
-stage: 1
-step_id: stage1-core
-step: core result model, strict contract loader, severity, report, check CLI, first real check
-state: done
+stage: 2a
+step_id: stage2a-matrix
+step: matrix.py, the one chunked read interface over dense, sparse, backed and h5py matrices
+state: in_progress
 updated: 2026-12-24
 ```
 
@@ -21,7 +21,8 @@ See [plan.md](plan.md) for the full v1 plan.
 | 0b | `.venv` on Python 3.13.17, anndata 0.14.0 | done |
 | 0c | Methodology audit: plan revised, CI + ruff + licence + README added, recorder fixed | done |
 | 1 | Core: result model, strict contract loader, severity, report, `check` CLI, one real check | done |
-| 2a | `matrix.py` chunked adapter + `checks/integrity.py` | planned |
+| 2a-matrix | `matrix.py` chunked adapter | in progress |
+| 2a-integrity | `checks/integrity.py`: shape, dtypes, NaN/Inf, orientation | planned |
 | 2b | `checks/representation.py` | planned |
 | 3 | `checks/split.py` | planned |
 | 4 | `checks/diff.py` + `diff` CLI | planned |
