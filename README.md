@@ -1,5 +1,9 @@
 # scguard
 
+[![tests](https://github.com/MaxZ613/scguard/actions/workflows/tests.yml/badge.svg)](https://github.com/MaxZ613/scguard/actions/workflows/tests.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
+
 Deterministic contract checks for AnnData (`.h5ad`) objects, for the gaps **between** single-cell / ML
 pipeline steps.
 
@@ -12,12 +16,15 @@ It is **not** a portal or ontology curation checker — that is
 [`cellxgene-schema`](https://github.com/chanzuckerberg/single-cell-curation) — and it makes no
 biological-correctness claims.
 
-> **Status: working, pre-release (`0.1.0.dev0`).** Both commands are built and carry 19 checks
-> between them, under a synthetic test suite that runs on every push. Packaging is being
-> finished now (stage 5), and the
-> **public Python API is not settled** — `import scguard` gives you a version number and nothing
-> more, so drive the tool through the CLI and read the `--json` envelope, not the internals.
-> See [docs/plan.md](docs/plan.md) for the v1 scope and stages.
+> **Status: v1 scope complete, pre-release (`0.1.0.dev0`), not yet on PyPI.** Both commands are
+> built and carry 19 checks between them, under a synthetic test suite that runs on every push
+> against Python 3.11, 3.12 and 3.13.
+>
+> **v1 ships no public Python API.** `import scguard` gives you a version number and nothing else;
+> the names inside the package are not a compatibility surface. Drive the tool through the
+> `scguard` command and read the `--json` envelope, whose `schema_version` is the part that is
+> versioned. Check ids are append-only and never renamed, so pinning one in CI is safe.
+> [docs/plan.md](docs/plan.md) has the v1 scope and the reasoning behind each decision.
 
 ## Install
 

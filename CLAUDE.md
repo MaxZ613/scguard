@@ -24,18 +24,17 @@ Scope, stages and design decisions: [docs/plan.md](docs/plan.md).
 src/scguard/        the package (src layout; import as `scguard`)
 tests/              pytest suite; synthetic AnnData fixtures only, never real data
 docs/plan.md        v1 plan
-docs/progress.md    stage progress (Mission Control reads the `progress` block)
+docs/progress.md    stage progress (a local dashboard of the maintainer's reads the block)
 docs/briefs/        per-step briefs, reports and reviews
 tools/              repo tooling that is not part of the package
 ```
 
 ## Environment
 
-`.venv/` (git-ignored) built from **Python 3.13.17** (`pymanager install 3.13`;
-`<python3.13>`). This PC's other Pythons do not work:
-3.15 has no `h5py` wheel and 3.9 is end-of-life. Rebuild with
-`<python3.13> -m venv .venv` then
-`.venv/Scripts/python.exe -m pip install -e ".[dev]"`.
+`.venv/` (git-ignored), built from **Python 3.13**. Two neighbouring versions do not work, which is
+worth knowing before you reach for whichever `python` is on PATH: 3.15 has no `h5py` wheel, and 3.9
+is end-of-life. Rebuild with `<python3.13> -m venv .venv` then
+`.venv/Scripts/python.exe -m pip install -e ".[dev]"` (on Linux or macOS, `.venv/bin/python`).
 
 ## anndata wrinkles to know (anndata 0.14.0)
 
@@ -69,15 +68,15 @@ Targeted runs — directly:
 .venv/Scripts/python.exe -m pytest tests/test_integrity.py -q
 ```
 
-Full suite — through the dashboard's test queue, so it waits for free cores (one Bash call of its own):
+Full suite:
 
 ```
-cd "<this checkout>" && "<the dashboard's python>" "<the dashboard's test queue>" run --cores 2 -- .venv/Scripts/python.exe -m pytest tests -q > "<scratchpad>/pytest.log" 2>&1
+.venv/Scripts/python.exe -m pytest tests -q
 ```
 
-Replace `<this checkout>` with the absolute path of the checkout you are in — in a worktree that is
-your worktree, not the path above; and `<scratchpad>` with your own scratchpad directory. Keep the
-rest of the line character for character, or the machine-wide guard will stop and ask.
+It takes a few minutes and uses two cores. The maintainer routes it through a local test queue that
+waits for free cores; that wrapper is personal setup, not part of this repo, so it lives in the
+maintainer's own global config rather than here.
 
 Every pytest run appends two lines to `.mc/test-runs.jsonl` (git-ignored, local only) via
 `tools/test_record_pytest.py`, loaded from the root `conftest.py`. `MC_TEST_RECORD=0` turns recording off for a run.
@@ -104,8 +103,9 @@ mistaken for `.venv`.
 - **When a step starts, moves to review, finishes or is blocked, update the block in `docs/progress.md`.**
 - **Tests use purely synthetic AnnData only** (`cell_0`, `gene_0`, `donor_A`, …), built in temp dirs. Never open real
   or personal data, and never commit `.h5ad` files.
-- **Deterministic:** no randomness without a fixed seed, no network, no wall-clock-dependent output. The same file and
-  contract always give the same verdict and the same exit code.
+- **Deterministic:** no randomness without a fixed seed, no network *at runtime*, no
+  wall-clock-dependent output. The same file and contract always give the same verdict and the same
+  exit code. (Installing into a clean venv to test packaging may of course use the network.)
 - **Checks never mutate the input.** Open `.h5ad` read-only (backed where it helps); never write to the file.
 - **Minimal dependencies:** `anndata`, `numpy`, `scipy`, `pyyaml` at runtime, `pytest` for tests. Ask before adding
   any other.
@@ -117,6 +117,4 @@ mistaken for `.venv`.
   error. A check that never ran must never read as green.
 - **Lint before reporting:** `.venv/Scripts/python.exe -m ruff check . && .venv/Scripts/python.exe -m ruff format --check .`
   CI runs both on Python 3.11, 3.12 and 3.13.
-- **Deterministic:** no randomness without a fixed seed, no network *at runtime*, no
-  wall-clock-dependent output. (Installing into a clean venv in stage 5 may use the network.)
 - Don't write to `pipeline.log` in this repo for now.

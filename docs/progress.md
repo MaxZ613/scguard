@@ -2,7 +2,10 @@
 
 Mission Control reads the first `progress` block below. Keep it current: update it when a step starts, moves to
 review, finishes or is blocked. `state` must be one of `planned`, `building`, `reviewing`, `done`, `blocked` --
-anything else is not a state the reader knows. Format: `<the dashboard's conventions doc>`, section 1.
+anything else is not a state the reader knows.
+
+The reader is a local dashboard of the maintainer's, not part of this repo; the block is plain text
+and costs nothing to keep current whether or not anything is reading it.
 
 ```progress
 stage: 5

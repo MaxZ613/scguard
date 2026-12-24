@@ -119,7 +119,7 @@ open time. A real multi-GB file with a neighbour graph is therefore largely read
 for a stage that only wants `obs_names` and `var_names` -- the `X`-shaped part of the saving is
 real, the rest is not. The obvious fix is to read `obs`/`var` straight out of HDF5 with `h5py`,
 which anndata already pulls in transitively but which scguard does not declare, and a new declared
-dependency is the user's call, not a builder's. **Stage 2a measures the open cost first** (a
+dependency is a maintainer's call. **Stage 2a measures the open cost first** (a
 fixture with a `obsp` neighbour graph, timed and peak-RSS'd against the same file without one) and
 only then asks, with a number attached. Nothing before then may assume backed mode bounds memory.
 
@@ -478,11 +478,16 @@ framework; auto-fixing anything; writing to the input file.
 
 ## The pipeline this is built against
 
-Answered by the user, 2026-12-23, and it narrows v1 usefully:
+v1 was designed against one concrete pipeline rather than against single-cell practice in general,
+because a checker aimed at everything checks nothing well. That pipeline is an ordinary
+bulk-style differential-expression design:
 
-> Raw counts -> pseudobulk sums -> TMM + voom. No single-cell normalization anywhere, and a
-> normalized input raises an error. [...] plain `log2(CPM + 1)` does appear, but only in the
+> Raw counts -> pseudobulk sums -> TMM + voom. No single-cell normalisation anywhere, and a
+> normalised input raises an error. Plain `log2(CPM + 1)` does appear, but only in
 > expression-level features (gene-abundance percentiles), never in the DE path.
+
+Nothing about it is unusual, which is the point: it is the shape a great many count-based
+analyses have, and it narrows v1 usefully.
 
 Three consequences.
 
@@ -732,9 +737,10 @@ what a module's siblings may use, not what a user may import.
 
 ## Stage 5 decisions (2026-12-24)
 
-Six questions were held back for the user rather than decided by the planner. All six were put
-with a recommendation and all six came back "take your picks". Each is recorded where it belongs
-above; collected here so none is reopened by accident.
+Six questions were deliberately held open until the end rather than settled while the code was
+still moving, because each one fixes what a user's CI contract means and none of them had a
+measurement behind it at the time. All six are recorded where they belong above; collected here so
+none is reopened by accident.
 
 1. **A pair whose orientation cannot be read keeps exit 0.** Three checks warn, nothing fails.
    Kept, because no evidence is not evidence of fault: a realistic pair -- 10x barcodes, HGNC

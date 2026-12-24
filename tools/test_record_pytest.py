@@ -1,6 +1,7 @@
 """Append one start line and one end line per pytest run to `.mc/test-runs.jsonl`.
 
-Format and rules: the dashboard's own conventions doc, section 2.
+This feeds a local dashboard of the maintainer's. It is optional and entirely local: the
+file it writes is git-ignored, nothing in scguard reads it, and `MC_TEST_RECORD=0` turns it off.
 Stdlib only, no new dependencies. Recording never fails a run: at most one warning line.
 Only counts and test ids are written -- never test output or messages.
 
