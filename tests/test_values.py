@@ -14,6 +14,7 @@ import pytest
 
 from scguard.values import (
     MAX_NAMED_VALUES,
+    PLACEHOLDER_TEXT,
     as_real,
     capped,
     column_values,
@@ -21,6 +22,7 @@ from scguard.values import (
     is_integral,
     is_label_value,
     is_number_value,
+    is_placeholder_value,
     is_text_value,
     named_values,
     plain,
@@ -110,6 +112,56 @@ class TestLabels:
     def test_text_predicate_asks_only_about_text(self) -> None:
         assert is_text_value("donor_A") is True
         assert is_text_value(3) is False
+
+
+class TestPlaceholders:
+    """Text that stands in for a missing value, which names no split and no group.
+
+    `is_label_value("")` is true -- a string is a label -- so without this predicate an empty or
+    `"nan"` cell becomes a split of its own, and a column half full of them reads as a partition.
+    """
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            " ",
+            "\t",
+            "  \n ",
+            "nan",
+            "NaN",
+            " NAN ",
+            "none",
+            "None",
+            "na",
+            "NA",
+            "n/a",
+            "N/A",
+            "null",
+            "NULL",
+        ],
+    )
+    def test_text_standing_in_for_a_missing_value(self, value: object) -> None:
+        assert is_placeholder_value(value) is True
+
+    @pytest.mark.parametrize(
+        "value",
+        ["train", "donor_A", "nancy", "nan_1", "banana", "none_of_the_above", "0", "na_pool", "N/As"],
+    )
+    def test_a_real_label_is_not_one(self, value: object) -> None:
+        """Substrings do not count: `nancy` and `na_pool` are names somebody chose."""
+        assert is_placeholder_value(value) is False
+
+    @pytest.mark.parametrize("value", [None, float("nan"), np.nan, 0, False, 3, pd.NA])
+    def test_non_text_is_never_one(self, value: object) -> None:
+        """A real null is already absent and pandas reports it; conflating the two would lose the
+        distinction between a value never written and one written as text."""
+        assert is_placeholder_value(value) is False
+
+    def test_the_vocabulary_is_pinned(self) -> None:
+        """Named here so widening it is a deliberate, visible change: these strings stop being
+        usable as split or group names the moment they are added."""
+        assert frozenset({"", "nan", "none", "na", "n/a", "null"}) == PLACEHOLDER_TEXT
 
 
 class TestColumnValues:
