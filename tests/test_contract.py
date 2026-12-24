@@ -242,3 +242,26 @@ def test_every_boolean_key_in_the_schema_is_typed():
 
     integrity = _SCHEMA.keys["integrity"].keys
     assert all(integrity[key] is _BOOL for key in ("require_unique_obs_index", "allow_nan", "allow_inf"))
+
+
+# ------------------------------------------------------- integrity.check_orientation (2a)
+
+
+@pytest.mark.parametrize("value", ['"yes"', '"true"', '"false"', "1", "[]"])
+def test_check_orientation_must_be_a_real_boolean(write_contract, value: str):
+    """`check_orientation: "yes"` is a *string*, and a string must not switch a check on."""
+    pattern = re.escape("expected true or false at integrity.check_orientation")
+    with pytest.raises(ContractError, match=pattern):
+        load_contract(write_contract(f"version: 1\nintegrity:\n  check_orientation: {value}\n"))
+
+
+@pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
+def test_check_orientation_accepts_a_real_boolean(write_contract, value: str, expected: bool):
+    contract = load_contract(write_contract(f"version: 1\nintegrity:\n  check_orientation: {value}\n"))
+    assert contract.section("integrity")["check_orientation"] is expected
+
+
+def test_check_orientation_is_typed_in_the_schema():
+    from scguard.contract import _BOOL, _SCHEMA
+
+    assert _SCHEMA.keys["integrity"].keys["check_orientation"] is _BOOL

@@ -24,6 +24,7 @@ CHECK_IDS: tuple[str, ...] = (
     "integrity.no_nonfinite",
     "integrity.obs_columns_declared",
     "integrity.var_columns_declared",
+    "integrity.orientation_plausible",
 )
 
 #: The checks `scguard check` runs. Order here is irrelevant: output is sorted by id.
@@ -34,6 +35,7 @@ DEFAULT_CHECKS: tuple[Callable[[Any, Contract], CheckResult], ...] = (
     integrity.check_no_nonfinite,
     integrity.check_obs_columns_declared,
     integrity.check_var_columns_declared,
+    integrity.check_orientation_plausible,
 )
 
 

@@ -26,7 +26,8 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -832,3 +833,435 @@ def _check_columns_declared(adata: Any, contract: Contract, *, axis: str, check_
     summary = f"{counts['fail']} failed, {counts['warn']} warned of {len(columns)} {noun}: "
     status = Status.FAIL if counts["fail"] else Status.WARN
     return CheckResult(check_id, status, summary + "; ".join(clauses), details)
+
+
+# ------------------------------------------------------- orientation (plan.md, convention C)
+#
+# The convention this check assumes, and how it establishes it: none and all of them. It is the
+# check that establishes the convention every *other* check assumes -- that rows are cells and
+# columns are genes. Nothing in the `.h5ad` format records which axis is which, and anndata
+# accepts a genes x cells file without a murmur, so a row-sum statistic on one is a perfectly
+# well-formed number about the wrong axis (plan.md measured 1.896785 on a 600x400 transposed
+# file). It establishes the convention from the *labels* and the annotation column names, names
+# the evidence in its detail, and reports `warn` rather than `pass` when there is none: a check
+# that guesses the axis is worse than no check, because it turns an open question into a false
+# certainty.
+
+#: How many labels of one axis are classified. Shorter axes are classified whole.
+MAX_SAMPLED_LABELS = 500
+
+#: The share of a sample one reading must hold before the axis is read as that kind. Two thirds
+#: is a clear majority: a file with a quarter of its labels cryptic still reads, and a near-even
+#: split reads `unknown` rather than resolving a coin toss into a verdict.
+MAJORITY_FRACTION = 2 / 3
+
+#: The longest string still treated as symbol-shaped; past this it is prose or a path, not a gene.
+MAX_SYMBOL_LENGTH = 20
+
+#: Ensembl accessions -- `ENSG00000141510`, `ENSMUSG00000017167`, with or without a `.3` version
+#: suffix. Transcript ids (`ENST...`) count: they label features, never cells.
+_ENSEMBL = re.compile(r"^ENS[A-Z]{0,6}[GT]\d{6,}(?:\.\d+)?$")
+
+#: `gene_0`, `feature_12`, `Gene-7` -- this repo's house style and many pipelines'.
+_GENE_PREFIX = re.compile(r"^(?:gene|feature)[-_]\S*$", re.IGNORECASE)
+
+#: `cell_0`, `barcode_12`.
+_CELL_PREFIX = re.compile(r"^(?:cell|barcode)[-_]\S*$", re.IGNORECASE)
+
+#: Barcodes: a run of 12 or more bases, with any number of prefix segments and any number of
+#: suffix segments. Deliberately generous on the decorations, because real barcodes arrive
+#: wearing all of them -- `AAACCTGAGAAACCAT-1`, `-1-0` from a `concat`, `-1_1` from a Seurat
+#: merge, `.1` from `make.unique`, `-L001`, `10X_P7_4_AAACCTGAGAAACCAT-1` (two prefix segments),
+#: `donor1_tissueA_AAACCTGA...-1`. The 12-base run is what identifies it, and no gene identifier
+#: has one: `ENSG00000141510`, `AT1G01010` and `MT-CO1` carry no 12-letter stretch of A/C/G/T/N.
+_BARCODE = re.compile(r"^(?:[A-Za-z0-9]+[-_.:])*[ACGTN]{12,}(?:[-_.][A-Za-z0-9]+)*$")
+
+#: Symbol-shaped: `CD3E`, `MT-CO1`, `HLA-DRB1`. Upper case, starting with a letter. This is a
+#: *shape*, never a gene list: shipping one would be a biological claim, which plan.md puts out
+#: of scope. A label matching nothing is `unknown`, which is ordinary and costs the file nothing.
+#:
+#: **This shape is not distinctive, and it does not decide an axis on its own** -- see
+#: `_PROVISIONAL_GENES`. No regex separates the gene `H19` from the plate well `H12`, or `TP53`
+#: from the condition label `CTRL1`; a check that read one as decisive would state the wrong axis
+#: with confidence on every plate-based and pseudobulk file, which is this project's own bug class.
+_SYMBOL = re.compile(r"^[A-Z][A-Z0-9]*(?:[-.][A-Z0-9]+)*$")
+
+#: Nucleotides, so a short all-ACGT string (`CAT`, `TAC`) is never read as a symbol on its shape.
+_BASES = frozenset("ACGTN")
+
+#: Every morphology class, in the order the detail reports them. Append-only, never renamed.
+MORPHOLOGY_CLASSES: tuple[str, ...] = (
+    "ensembl",
+    "symbol",
+    "gene_prefix",
+    "barcode",
+    "cell_prefix",
+    "unknown",
+)
+
+#: Gene-ish shapes that identify an axis by themselves: an Ensembl accession and a `gene_` /
+#: `feature_` prefix are written by a pipeline that meant genes, and nothing names a cell that way.
+_GENE_CLASSES = frozenset({"ensembl", "gene_prefix"})
+
+#: Gene-ish shapes that only *corroborate*. A majority of these reads `genes_provisional`, which
+#: becomes a reading only if the same axis carries a gene-only column or the opposite axis reads
+#: cells; otherwise the axis is `unknown`, which is the honest answer for `A1 ... P24`.
+_PROVISIONAL_GENE_CLASSES = frozenset({"symbol"})
+
+_CELL_CLASSES = frozenset({"barcode", "cell_prefix"})
+
+#: Everything gene-ish, for the reported `n_gene_like` count only -- never for a verdict.
+_ANY_GENE_CLASS = _GENE_CLASSES | _PROVISIONAL_GENE_CLASSES
+
+#: The reading a majority of merely-provisional gene shapes gives. Never reaches the decision
+#: table: `_resolve_provisional` turns it into `genes` or `unknown` first.
+_PROVISIONAL_GENES = "genes_provisional"
+
+#: How a message describes each class.
+_CLASS_PHRASES: dict[str, str] = {
+    "ensembl": "Ensembl-shaped",
+    "symbol": "symbol-shaped",
+    "gene_prefix": "`gene_`/`feature_`-prefixed",
+    "barcode": "barcode-shaped",
+    "cell_prefix": "`cell_`/`barcode_`-prefixed",
+    "unknown": "unrecognised",
+}
+
+#: Annotation column names that can only describe genes. An **append-only convention**: a name
+#: not listed here contributes exactly zero, and nothing that could sit on either axis belongs
+#: (`total_counts` and `batch` are on both in the wild, so they say nothing and are absent).
+GENE_AXIS_COLUMNS: tuple[str, ...] = (
+    "dispersions",
+    "dispersions_norm",
+    "feature_biotype",
+    "feature_id",
+    "feature_name",
+    "feature_reference",
+    "gene_id",
+    "gene_ids",
+    "gene_name",
+    "gene_symbol",
+    "gene_symbols",
+    "highly_variable",
+    "highly_variable_rank",
+    "mean_counts",
+    "means",
+    # Not `n_cells`: it is `var`'s after `filter_genes`, but it is also the standard `obs` column
+    # of a pseudobulk or metacell object (how many cells went into this row), so by this list's
+    # own rule -- only names that cannot belong to both axes -- it must contribute zero.
+    "n_cells_by_counts",
+    "pct_dropout_by_counts",
+)
+
+#: The same, for names that can only describe cells. Append-only, same rule.
+CELL_AXIS_COLUMNS: tuple[str, ...] = (
+    "cell_type",
+    "celltype",
+    "doublet_score",
+    "leiden",
+    "louvain",
+    "n_genes",
+    "n_genes_by_counts",
+    "pct_counts_mt",
+    "percent_mito",
+    "predicted_doublet",
+)
+
+#: What a pair of axis readings means. `obs` first, `var` second. Shape is deliberately absent:
+#: a 500-cell x 2000-HVG file is ordinary, so `n_obs` against `n_vars` gets no vote at all.
+_ORIENTATION_TABLE: dict[tuple[str, str], tuple[Status, str]] = {
+    ("cells", "genes"): (Status.PASS, "cells_x_genes"),
+    ("cells", "unknown"): (Status.PASS, "obs_is_cells_var_unknown"),
+    ("unknown", "genes"): (Status.PASS, "var_is_genes_obs_unknown"),
+    ("genes", "cells"): (Status.FAIL, "axes_swapped"),
+    ("genes", "unknown"): (Status.FAIL, "obs_carries_gene_identifiers"),
+    ("unknown", "cells"): (Status.FAIL, "var_carries_cell_identifiers"),
+    ("unknown", "unknown"): (Status.WARN, "indeterminate"),
+    ("cells", "cells"): (Status.WARN, "conflicting_evidence"),
+    ("genes", "genes"): (Status.WARN, "conflicting_evidence"),
+}
+
+#: The advice a `fail` ends with. Said, never done: plan.md forbids auto-fixing.
+_TRANSPOSE_HINT = "the file looks stored genes x cells -- `adata.T` before writing"
+
+
+def _label_class(label: Any) -> str:
+    """Which morphology class one label falls in, or `unknown`.
+
+    Order matters. A 10x barcode is an upper-case run of letters and satisfies the symbol shape
+    as well, so the barcode and prefix tests run first; `CAT` is excluded from the symbol shape
+    by `_BASES` for the mirror-image reason.
+    """
+    text = str(label).strip()
+    if not text:
+        return "unknown"
+    if _CELL_PREFIX.match(text):
+        return "cell_prefix"
+    if _GENE_PREFIX.match(text):
+        return "gene_prefix"
+    if _BARCODE.match(text):
+        return "barcode"
+    if _ENSEMBL.match(text):
+        return "ensembl"
+    if 2 <= len(text) <= MAX_SYMBOL_LENGTH and _SYMBOL.match(text) and not set(text) <= _BASES:
+        return "symbol"
+    return "unknown"
+
+
+def _sample_positions(length: int, limit: int = MAX_SAMPLED_LABELS) -> list[int]:
+    """Evenly spaced positions into an axis of `length` labels -- never the first `limit`.
+
+    Real files arrive sorted: by chromosome, by name, by mean expression. The first 500 labels
+    of a sorted axis are not a sample of it, they are its corner, and a file whose first block
+    is Ensembl and whose tail is cryptic would read as a confident gene axis. Spacing is a pure
+    function of the length, so the same file always yields the same positions and the same
+    counts.
+    """
+    if length <= 0:
+        return []
+    if length <= limit:
+        return list(range(length))
+    spaced = np.rint(np.linspace(0, length - 1, limit)).astype(np.int64)
+    return [int(position) for position in np.unique(spaced)]
+
+
+def _morphology(labels: Iterable[Any]) -> tuple[dict[str, int], str]:
+    """Classify a sample of labels: the per-class counts and the reading they give.
+
+    A reading needs `MAJORITY_FRACTION` of the sample, so 340 of 500 does not read as anything
+    and the counts are reported either way -- a user disputing the verdict can see which it was.
+
+    Only the distinctive gene shapes read as `genes` outright. A majority of symbol-shaped
+    labels reads as `_PROVISIONAL_GENES`, because `A1 ... P24` (a plate), `CTRL1 ... KO12` (a
+    pseudobulk design) and `GSM4293024` (an accession) are all symbol-shaped and none of them
+    is a gene.
+    """
+    counts = dict.fromkeys(MORPHOLOGY_CLASSES, 0)
+    for label in labels:
+        counts[_label_class(label)] += 1
+
+    sampled = sum(counts.values())
+    if sampled == 0:
+        return counts, "unknown"
+    gene_like = sum(counts[name] for name in MORPHOLOGY_CLASSES if name in _GENE_CLASSES)
+    provisional = sum(counts[name] for name in MORPHOLOGY_CLASSES if name in _PROVISIONAL_GENE_CLASSES)
+    cell_like = sum(counts[name] for name in MORPHOLOGY_CLASSES if name in _CELL_CLASSES)
+    # The classes are disjoint, so no two of these can clear a two-thirds majority at once and
+    # the order below decides nothing.
+    needed = math.ceil(sampled * MAJORITY_FRACTION)
+    if gene_like >= needed:
+        return counts, "genes"
+    if cell_like >= needed:
+        return counts, "cells"
+    if gene_like + provisional >= needed:
+        return counts, _PROVISIONAL_GENES
+    return counts, "unknown"
+
+
+def _metadata_reading(columns: Iterable[Any]) -> tuple[list[str], list[str], str]:
+    """Recognised gene-only and cell-only column names on one axis, and the reading they give.
+
+    Finding `highly_variable` on `obs` is evidence on its own: no convention puts it there. Both
+    names at once on one axis is contradictory, not a tie-break.
+    """
+    names = [str(name) for name in columns]
+    gene_names = sorted({name for name in names if name.lower() in GENE_AXIS_COLUMNS})
+    cell_names = sorted({name for name in names if name.lower() in CELL_AXIS_COLUMNS})
+    if gene_names and cell_names:
+        return gene_names, cell_names, "conflict"
+    if gene_names:
+        return gene_names, cell_names, "genes"
+    if cell_names:
+        return gene_names, cell_names, "cells"
+    return gene_names, cell_names, "unknown"
+
+
+def _axis_evidence(index: Any, columns: Any, *, axis: str) -> dict[str, Any]:
+    """Everything this check knows about one axis. Reads labels and column names; never `X`."""
+    length = len(index)
+    positions = _sample_positions(length)
+    labels = [index[position] for position in positions]
+    counts, morphology = _morphology(labels)
+    gene_names, cell_names, metadata = _metadata_reading(columns)
+
+    if metadata == "conflict":
+        reading = "conflict"
+    elif morphology == _PROVISIONAL_GENES:
+        # A gene-only column on this axis is the corroboration the shape needed; a cell-only
+        # column outweighs it outright, which is how a `cell_type` column rescues a plate.
+        reading = metadata if metadata != "unknown" else _PROVISIONAL_GENES
+    else:
+        # A list, not a set: nothing about this verdict may depend on set iteration order.
+        stated = [reading for reading in (morphology, metadata) if reading != "unknown"]
+        if len(stated) == 2 and stated[0] != stated[1]:
+            reading = "conflict"
+        else:
+            reading = stated[0] if stated else "unknown"
+
+    return {
+        "axis": axis,
+        "n_labels": length,
+        "n_sampled": len(positions),
+        "morphology_counts": counts,
+        "n_gene_like": sum(counts[name] for name in MORPHOLOGY_CLASSES if name in _ANY_GENE_CLASS),
+        "n_cell_like": sum(counts[name] for name in MORPHOLOGY_CLASSES if name in _CELL_CLASSES),
+        "morphology_reading": morphology,
+        "gene_only_columns": gene_names,
+        "cell_only_columns": cell_names,
+        "metadata_reading": metadata,
+        "reading": reading,
+        "reading_was_provisional": False,
+    }
+
+
+def _resolve_provisional(
+    obs: Mapping[str, Any], var: Mapping[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Turn a `_PROVISIONAL_GENES` reading into `genes` or `unknown`, one axis at a time.
+
+    A symbol-shaped axis is read as genes only once the *other* axis is read as cells; alone it
+    is `unknown`, so a plate (`A1 ... P24`) against unrecognised row labels is indeterminate
+    rather than confidently wrong. Promotion never changes a verdict's status -- `genes` against
+    `cells` fails where `unknown` against `cells` also fails, and `cells` against `genes` passes
+    where `cells` against `unknown` also passes -- only which reason and message are reported.
+    Both axes resolve against the other's *unresolved* reading, which is never `cells` for a
+    provisional axis, so the result does not depend on the order of the two.
+    """
+    resolved: list[dict[str, Any]] = []
+    for entry, other in ((obs, var), (var, obs)):
+        if entry["reading"] != _PROVISIONAL_GENES:
+            resolved.append(dict(entry))
+            continue
+        promoted = "genes" if other["reading"] == "cells" else "unknown"
+        resolved.append({**entry, "reading": promoted, "reading_was_provisional": True})
+    return resolved[0], resolved[1]
+
+
+def _dominant_class(counts: Mapping[str, int]) -> str:
+    """The class holding most of the sample. Ties break by `MORPHOLOGY_CLASSES` order, not by
+    dict or set iteration, so the message is as deterministic as the verdict."""
+    return max(MORPHOLOGY_CLASSES, key=lambda name: (counts.get(name, 0), -MORPHOLOGY_CLASSES.index(name)))
+
+
+def _evidence_phrase(entry: Mapping[str, Any]) -> str:
+    """One axis's evidence, short enough for a one-line message."""
+    counts = entry["morphology_counts"]
+    sampled = entry["n_sampled"]
+    if sampled == 0:
+        parts = ["no labels at all"]
+    else:
+        dominant = _dominant_class(counts)
+        parts = [f"{counts[dominant]} of {sampled} {_CLASS_PHRASES[dominant]}"]
+    recognised = list(entry["gene_only_columns"]) + list(entry["cell_only_columns"])
+    if recognised:
+        named = ", ".join(f"`{name}`" for name in recognised[:MAX_NAMED_COLUMNS])
+        parts.append(f"column(s) {named}")
+    if entry["reading_was_provisional"] and entry["reading"] == "unknown":
+        parts.append("symbol-shaped alone does not name an axis")
+    return "; ".join(parts)
+
+
+def _orientation_message(reason: str, obs: Mapping[str, Any], var: Mapping[str, Any]) -> str:
+    """The sentence a user acts on. A `fail` names the fix, not just the fault."""
+    obs_evidence = f"obs ({_evidence_phrase(obs)})"
+    var_evidence = f"var ({_evidence_phrase(var)})"
+    shape = f"shape is {obs['n_labels']} x {var['n_labels']}, which was not used as evidence"
+
+    if reason == "cells_x_genes":
+        return f"stored cells x genes: {obs_evidence} reads as cells, {var_evidence} as genes; {shape}"
+    if reason == "obs_is_cells_var_unknown":
+        return (
+            f"stored cells x genes on the evidence of obs alone: {obs_evidence} reads as cells, "
+            f"while var was not recognised either way, {var_evidence}, which is ordinary; {shape}"
+        )
+    if reason == "var_is_genes_obs_unknown":
+        return (
+            f"stored cells x genes on the evidence of var alone: {var_evidence} reads as genes, "
+            f"while obs was not recognised either way, {obs_evidence}, which is ordinary; {shape}"
+        )
+    if reason == "axes_swapped":
+        return (
+            f"the axes are swapped: {obs_evidence} carries gene identifiers and "
+            f"{var_evidence} carries cell identifiers; {_TRANSPOSE_HINT}; {shape}"
+        )
+    if reason == "obs_carries_gene_identifiers":
+        return (
+            f"obs carries gene identifiers, whatever var holds: {obs_evidence}, "
+            f"against {var_evidence}; {_TRANSPOSE_HINT}; {shape}"
+        )
+    if reason == "var_carries_cell_identifiers":
+        return (
+            f"var carries cell identifiers, whatever obs holds: {var_evidence}, "
+            f"against {obs_evidence}; {_TRANSPOSE_HINT}; {shape}"
+        )
+    if reason == "conflicting_evidence":
+        return (
+            f"contradictory evidence about which axis is which: {obs_evidence}, {var_evidence}; "
+            "this is not a pass -- until it is resolved, every per-cell verdict on this file "
+            "may be a statement about genes"
+        )
+    return (
+        f"cannot tell which axis is which: {obs_evidence}, {var_evidence}; "
+        "this is not a pass -- every per-cell verdict on this file may be a statement about "
+        f"genes; {shape}"
+    )
+
+
+def check_orientation_plausible(adata: Any, contract: Contract) -> CheckResult:
+    """`integrity.orientation_plausible` -- is the matrix stored cells x genes?
+
+    Judged from identifier morphology (decisive where the shape is distinctive -- an Ensembl
+    accession, a `gene_` prefix, a barcode; only corroborating where it is not, as a bare
+    symbol shape is) and from `obs`/`var` column names, and never from the shape: a 500-cell
+    x 2000-HVG file is an ordinary thing to own, so a check that voted on `n_obs` against
+    `n_vars` would be a false alarm on half the real files in existence. The shape travels in
+    the detail as context only.
+
+    **A file whose orientation cannot be read never comes back `pass`.** `pass` means "I found
+    positive evidence of cells x genes"; no evidence is `warn`, and contradictory evidence is
+    `warn` too. The matrix is never read, so this costs the same on a 2-million-cell file as on
+    a fixture, and nothing is mutated or transposed -- the message says what to do, this does
+    not do it.
+    """
+    check_id = "integrity.orientation_plausible"
+    key = "check_orientation"
+    section = contract.section("integrity")
+    if section is None:
+        return _skipped(check_id, "no `integrity:` section in the contract", "section_absent")
+    if key not in section:
+        return _skipped(check_id, f"`integrity.{key}` is not declared in the contract", "key_absent")
+    if not section[key]:
+        return _skipped(
+            check_id, f"`integrity.{key}` is false, so orientation was not checked", "not_required"
+        )
+
+    try:
+        obs = _axis_evidence(adata.obs_names, adata.obs.columns, axis="obs")
+        var = _axis_evidence(adata.var_names, adata.var.columns, axis="var")
+    except Exception as exc:  # one record per id, always -- a check that returns nothing reads as green
+        return CheckResult(
+            check_id,
+            Status.WARN,
+            f"orientation could not be read: {type(exc).__name__}: {exc}",
+            {"reason": "internal_error", "error": f"{type(exc).__name__}: {exc}"},
+        )
+
+    obs, var = _resolve_provisional(obs, var)
+
+    if "conflict" in (obs["reading"], var["reading"]):
+        status, reason = Status.WARN, "conflicting_evidence"
+    else:
+        status, reason = _ORIENTATION_TABLE[obs["reading"], var["reading"]]
+
+    details: dict[str, Any] = {
+        "reason": reason,
+        "obs_reading": obs["reading"],
+        "var_reading": var["reading"],
+        "n_obs": obs["n_labels"],
+        "n_vars": var["n_labels"],
+        "shape_is_context_only": True,
+        "majority_fraction": MAJORITY_FRACTION,
+        "obs": obs,
+        "var": var,
+    }
+    return CheckResult(check_id, status, _orientation_message(reason, obs, var), details)
