@@ -43,6 +43,19 @@ tools/              repo tooling that is not part of the package
   gives `['counts', None]`. Always filter `None` out before treating keys as layer names, or you will report a
   layer that does not exist and crash on `sorted()`.
 - **`anndata.__version__` is deprecated.** Use `importlib.metadata.version("anndata")`.
+- **Layer key order differs between modes.** In memory you get `['counts', None]`; backed you get
+  `[None, 'counts']`. Never depend on the order; filter `None` out and sort.
+- **A backed matrix is not a sparse matrix.** `adata.X` in backed mode is a `_CSRDataset`, and
+  `.data`, `.nnz`, `.min()`, `.sum()` and `.getnnz()` are all absent from it — only `.shape` and
+  `.dtype` survive. Slicing (`X[0:5]`) materialises a real `csr_matrix`. Everything that touches a
+  matrix goes through `scguard.matrix`, never straight at `X`, or it will pass in memory and break
+  on the first backed file.
+- **float32 counts are exact.** Integrality holds even above 2^24; it is not a precision hazard.
+  Row *sums* are — accumulate them in float64.
+- **Fixture hazard: always pass `index=` when building an `obs` column.** A bare
+  `pd.Series([...])` dropped into a `DataFrame` with string row labels aligns against its own
+  `RangeIndex`, fills the column with `NaN`, and then fails on write with a misleading error about
+  converting non-string objects to strings.
 
 ## Running the tests
 
@@ -55,8 +68,12 @@ Targeted runs — directly:
 Full suite — through the dashboard's test queue, so it waits for free cores (one Bash call of its own):
 
 ```
-cd "<the main checkout>" && "<the dashboard's python>" "<the dashboard's test queue>" run --cores 2 -- .venv/Scripts/python.exe -m pytest tests -q > "<scratchpad>/pytest.log" 2>&1
+cd "<this checkout>" && "<the dashboard's python>" "<the dashboard's test queue>" run --cores 2 -- .venv/Scripts/python.exe -m pytest tests -q > "<scratchpad>/pytest.log" 2>&1
 ```
+
+Replace `<this checkout>` with the absolute path of the checkout you are in — in a worktree that is
+your worktree, not the path above; and `<scratchpad>` with your own scratchpad directory. Keep the
+rest of the line character for character, or the machine-wide guard will stop and ask.
 
 Every pytest run appends two lines to `.mc/test-runs.jsonl` (git-ignored, local only) via
 `tools/test_record_pytest.py`, loaded from the root `conftest.py`. `MC_TEST_RECORD=0` turns recording off for a run.
@@ -74,4 +91,12 @@ Recording never fails a run.
   any other.
 - **Every check is one named, independently testable unit** returning a result record — no check does its own
   printing or `sys.exit`.
+- **Check ids are a compatibility surface:** append-only, never renamed. Users pin `severity:`
+  entries and CI filters to them.
+- **A missing contract section is `skipped`, never `pass`,** and an unknown contract key is an
+  error. A check that never ran must never read as green.
+- **Lint before reporting:** `.venv/Scripts/python.exe -m ruff check . && .venv/Scripts/python.exe -m ruff format --check .`
+  CI runs both on Python 3.11, 3.12 and 3.13.
+- **Deterministic:** no randomness without a fixed seed, no network *at runtime*, no
+  wall-clock-dependent output. (Installing into a clean venv in stage 5 may use the network.)
 - Don't write to `pipeline.log` in this repo for now.

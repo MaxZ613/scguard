@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,18 +8,23 @@ version = "0.1.0.dev0"
 description = "Deterministic contract checks for AnnData (.h5ad) objects between single-cell / ML pipeline steps"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Max Zhou" }]
 keywords = ["anndata", "single-cell", "data-validation", "h5ad"]
-dependencies = [
-  "anndata>=0.10",
-  "numpy>=1.24",
-  "scipy>=1.10",
-  "pyyaml>=6.0",
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Typing :: Typed",
 ]
+# anndata floor is what we actually test (see docs/plan.md: the `None` layer key and
+# backed-mode _CSRDataset behaviour are verified on 0.14 only). Raise claims, never guess them.
+dependencies = ["anndata>=0.14", "numpy>=1.24", "scipy>=1.10", "pyyaml>=6.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
 
 [project.scripts]
 scguard = "scguard.cli:main"
@@ -27,8 +32,34 @@ scguard = "scguard.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+scguard = ["py.typed"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 addopts = "-q"
-filterwarnings = ["error::DeprecationWarning:scguard.*"]
+# Our own deprecated-API usage must fail the suite. A library warning raised with
+# stacklevel>=2 is attributed to OUR module, which is exactly what we want to catch;
+# warnings attributed to a dependency's own internals stay warnings.
+filterwarnings = [
+  "error::DeprecationWarning",
+  "error::FutureWarning",
+  "default::DeprecationWarning:anndata.*",
+  "default::FutureWarning:anndata.*",
+  "default::DeprecationWarning:zarr.*",
+  "default::FutureWarning:zarr.*",
+  "default::DeprecationWarning:h5py.*",
+  "default::FutureWarning:h5py.*",
+]
+
+[tool.ruff]
+line-length = 110
+src = ["src", "tests", "tools"]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]

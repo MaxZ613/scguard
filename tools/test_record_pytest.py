@@ -17,7 +17,7 @@ import os
 import subprocess
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 SUITE = "pytest"
@@ -27,11 +27,14 @@ MAX_LINE_BYTES = 8192
 GIT_TIMEOUT_S = 5.0
 
 # Options that narrow a run, so it is not the whole suite.
-_NARROWING_OPTIONS = ("keyword", "markexpr", "lf", "last_failed", "failedfirst", "deselect", "ignore", "ignore_glob")
+_NARROWING_OPTIONS = ("keyword", "markexpr", "lf", "stepwise", "deselect", "ignore", "ignore_glob")
+
+# Invocations that are not a test run at all: they must leave no trace in the record.
+_NON_RUN_OPTIONS = ("help", "version", "showfixtures", "show_fixtures_per_test", "markers", "collectonly")
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _git(args: list[str], cwd: Path) -> str | None:
@@ -150,7 +153,9 @@ class TestRunRecorder:
         if len(line.encode("utf-8")) > MAX_LINE_BYTES and "failed_ids" in payload:
             payload = dict(payload)
             ids = payload["failed_ids"]
-            while ids and len(json.dumps(payload, separators=(",", ":")).encode("utf-8")) + 1 > MAX_LINE_BYTES:
+            while (
+                ids and len(json.dumps(payload, separators=(",", ":")).encode("utf-8")) + 1 > MAX_LINE_BYTES
+            ):
                 ids = ids[: len(ids) // 2]
                 payload["failed_ids"] = ids
             line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
@@ -171,6 +176,12 @@ class TestRunRecorder:
     def on_configure(self, config) -> None:
         if hasattr(config, "workerinput"):  # xdist worker; the controller records
             return
+        # `pytest --help` would otherwise leave a start line with no end (read as a
+        # cut-short run), and `pytest --co` a green zero-count "full suite" that masks
+        # the last real run. Neither is a test run; record nothing and stay silent.
+        for _name in _NON_RUN_OPTIONS:
+            if getattr(config.option, _name, None):
+                return
         switch = os.environ.get("MC_TEST_RECORD")
         rootpath = Path(str(config.rootpath)).resolve()
         try:
@@ -265,16 +276,28 @@ _RECORDER = TestRunRecorder()
 
 
 def pytest_configure(config) -> None:
-    _RECORDER.on_configure(config)
+    try:
+        _RECORDER.on_configure(config)
+    except Exception:  # recording never fails a run
+        _RECORDER.enabled = False
 
 
 def pytest_collectreport(report) -> None:
-    _RECORDER.on_collectreport(report)
+    try:
+        _RECORDER.on_collectreport(report)
+    except Exception:
+        _RECORDER.enabled = False
 
 
 def pytest_runtest_logreport(report) -> None:
-    _RECORDER.on_logreport(report)
+    try:
+        _RECORDER.on_logreport(report)
+    except Exception:
+        _RECORDER.enabled = False
 
 
 def pytest_sessionfinish(session, exitstatus) -> None:
-    _RECORDER.on_sessionfinish(exitstatus)
+    try:
+        _RECORDER.on_sessionfinish(exitstatus)
+    except Exception:
+        _RECORDER.enabled = False

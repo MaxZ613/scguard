@@ -39,6 +39,9 @@ data/
 *.mtx.gz
 *.csv.gz
 *.npz
+*.zarr/
+*.parquet
+*.feather
 
 # --- Mission Control test-run record (local only) ---
 .mc/
