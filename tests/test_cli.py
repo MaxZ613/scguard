@@ -245,6 +245,12 @@ def test_an_h5ad_without_x_is_still_readable(write_h5ad_without_x, write_contrac
     assert summary_line(passed=3) in out
 
 
+# This fixture's duplicate `obs_names` are the point of the test, so anndata's notice about
+# them is correct and expected. The CLI silences exactly that notice for real users (see
+# `cli._read_h5ad`), and this test deliberately calls `anndata.read_h5ad` itself to compare
+# against the CLI's backed path, so it opts out here rather than in the suite-wide config --
+# a blanket ignore would also hide an unexpected duplicate index in some other test.
+@pytest.mark.filterwarnings("ignore:Observation names are not unique")
 def test_backed_and_in_memory_agree_on_the_same_file(write_h5ad, write_contract, capsys):
     import anndata
 

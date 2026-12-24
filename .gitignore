@@ -37,7 +37,10 @@ data/
 *.loom
 *.mtx
 *.mtx.gz
+*.csv
 *.csv.gz
+*.tsv
+*.tsv.gz
 *.npz
 *.zarr/
 *.parquet
