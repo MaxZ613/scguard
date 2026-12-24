@@ -53,3 +53,6 @@ desktop.ini
 .idea/
 .vscode/
 *.swp
+
+# builder worktrees (kept inside the project folder)
+.worktrees/
