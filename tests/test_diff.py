@@ -1,0 +1,1313 @@
+"""`scguard diff`: what a pipeline step preserved, and what the tool may not guess.
+
+Every fixture here is synthetic and built in a temp dir (`cell_0`, `gene_0`, `donor_0`); no real
+or personal data is opened and no `.h5ad` is committed. The shapes are the ones the stage was
+briefed on -- 300 cells x 2000 genes over 10 donors, seed 0 -- because three of the numbers these
+tests assert (retention 0.6667, gene retention exactly 0.1, a density rise past 0.2) only mean
+something at that size.
+
+Most tests build AnnData objects in memory and call the check functions directly; files are
+written only where the test is about a *file* (the backed pair, and the CLI).
+
+Fixture hazard, learned the hard way: an `obs` column built as an index-less `pd.Series` inside a
+`DataFrame` with string row labels aligns against its own `RangeIndex`, fills the column with
+`NaN`, and then fails on write with a misleading error. Always pass `index=`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import warnings
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import anndata
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+import yaml
+
+from scguard.checks.diff import (
+    CELL_RETENTION,
+    COUNTS_CONSERVED,
+    DENSITY,
+    DIFF_CHECK_IDS,
+    GENE_RETENTION,
+    PROTECTED_LAYERS,
+    check_cell_retention,
+    check_counts_conserved,
+    check_density,
+    check_gene_retention,
+    check_protected_layers,
+    run_diff_checks,
+)
+from scguard.cli import main
+from scguard.contract import parse_contract
+from scguard.matrix import view
+from scguard.results import Status
+
+N_OBS = 300
+N_VARS = 2000
+N_DONORS = 10
+
+#: The contract bounds docs/plan.md ships, written out rather than defaulted: a `diff:` key that
+#: is absent is `skipped`, so every test that wants a verdict declares what it is judging on.
+BOUNDS: dict[str, Any] = {
+    "min_cell_retention": 0.5,
+    "min_gene_retention": 0.1,
+    "protected_layers": ["counts"],
+    "max_density_drop": 0.2,
+}
+
+
+def contract_for(diff: Mapping[str, Any] | None = None, **extra: Any) -> Any:
+    """A parsed contract whose `diff:` section is exactly what the test asked for."""
+    raw: dict[str, Any] = {"version": 1, **extra}
+    if diff is not None:
+        raw["diff"] = dict(diff)
+    return parse_contract(raw)
+
+
+def counts(n_obs: int = N_OBS, n_vars: int = N_VARS, *, seed: int = 0) -> np.ndarray:
+    """A deterministic float32 counts matrix: sparse, whole-numbered, a few bright genes."""
+    rng = np.random.default_rng(seed)
+    base = rng.poisson(0.3, size=(n_obs, n_vars))
+    bright = rng.binomial(1, 0.02, size=(n_obs, n_vars)) * 5
+    return (base + bright).astype(np.float32)
+
+
+def build(
+    values: np.ndarray,
+    *,
+    obs_names: Sequence[str] | None = None,
+    var_names: Sequence[str] | None = None,
+    donors: Sequence[Any] | None = None,
+    layers: Mapping[str, np.ndarray] | None = None,
+    as_sparse: bool = True,
+) -> anndata.AnnData:
+    """One AnnData from a dense array, sparse by default (which is what a real file is)."""
+    n_obs, n_vars = values.shape
+    rows = list(obs_names) if obs_names is not None else [f"cell_{i}" for i in range(n_obs)]
+    cols = list(var_names) if var_names is not None else [f"gene_{j}" for j in range(n_vars)]
+    obs_df = pd.DataFrame(index=pd.Index(rows, dtype=object))
+    if donors is not None:
+        obs_df["donor_id"] = pd.Series(list(donors), index=obs_df.index)  # index= -- see the docstring
+    adata = anndata.AnnData(
+        X=sp.csr_matrix(values) if as_sparse else np.array(values),
+        obs=obs_df,
+        var=pd.DataFrame(index=pd.Index(cols, dtype=object)),
+    )
+    for name, layer in (layers or {}).items():
+        adata.layers[name] = sp.csr_matrix(layer) if as_sparse else np.array(layer)
+    return adata
+
+
+def donor_of(i: int) -> str:
+    return f"donor_{i % N_DONORS}"
+
+
+def cell_pre(values: np.ndarray | None = None, *, with_counts: bool = True) -> anndata.AnnData:
+    """The pre file every test starts from: 300 cells x 2000 genes, 10 donors."""
+    values = counts() if values is None else values
+    return build(
+        values,
+        donors=[donor_of(i) for i in range(values.shape[0])],
+        layers={"counts": values} if with_counts else None,
+    )
+
+
+def pseudobulk_values(values: np.ndarray, *, groups: Sequence[str] | None = None) -> np.ndarray:
+    """Donor-level sums as a plain array, for a post file that needs them without a layer."""
+    names = sorted({donor_of(i) for i in range(values.shape[0])}) if groups is None else list(groups)
+    rows = np.zeros((len(names), values.shape[1]), dtype=np.float32)
+    for position, name in enumerate(names):
+        mask = np.array([donor_of(i) == name for i in range(values.shape[0])])
+        if mask.any():
+            rows[position] = values[mask].sum(axis=0)
+    return rows
+
+
+def pseudobulk(values: np.ndarray, *, groups: Sequence[str] | None = None) -> anndata.AnnData:
+    """Donor-level sums of `values` -- the step this tool is actually built against.
+
+    It carries a summed `counts` layer, as a real pseudobulk step does: the interesting question
+    is what a protected layer means once the rows are groups, not whether one is missing.
+    """
+    names = sorted({donor_of(i) for i in range(values.shape[0])}) if groups is None else list(groups)
+    rows = pseudobulk_values(values, groups=groups)
+    return build(rows, obs_names=names, layers={"counts": rows})
+
+
+def qc_filter(values: np.ndarray, keep: int) -> anndata.AnnData:
+    """The honest passing case: the first `keep` cells survive, every gene and layer intact."""
+    kept = values[:keep]
+    return build(
+        kept,
+        obs_names=[f"cell_{i}" for i in range(keep)],
+        donors=[donor_of(i) for i in range(keep)],
+        layers={"counts": kept},
+    )
+
+
+def status_of(results: Sequence[Any], check_id: str) -> Status:
+    return next(result.status for result in results if result.id == check_id)
+
+
+def record(results: Sequence[Any], check_id: str) -> Any:
+    return next(result for result in results if result.id == check_id)
+
+
+def write(adata: anndata.AnnData, path: Path) -> Path:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*names are not unique.*", category=UserWarning)
+        adata.write_h5ad(path)
+    return path
+
+
+def diff_summary_line(*, failed: int = 0, warned: int = 0, passed: int = 0) -> str:
+    """The reporter's tally line, with `skipped` derived from the registry, never written out.
+
+    A tally written as a literal breaks the moment a later stage appends an id, while nothing is
+    wrong; derived, these tests speak up only when a *verdict* moves.
+    """
+    accounted = failed + warned + passed
+    assert accounted <= len(DIFF_CHECK_IDS)
+    return f"{failed} failed, {warned} warned, {passed} passed, {len(DIFF_CHECK_IDS) - accounted} skipped"
+
+
+# --- Seen 1: the pseudobulk pair, with and without the key ----------------------------------
+
+
+def test_pseudobulk_pair_with_the_aggregation_key_retains_everything():
+    """Seen 1: the user's own pipeline step. 0 shared obs ids, and retention 1.0000."""
+    values = counts()
+    pre, post = cell_pre(values), pseudobulk(values)
+    assert not set(pre.obs_names) & set(post.obs_names), "the fixture must share no obs id"
+
+    result = check_cell_retention(pre, post, contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"}))
+
+    assert result.status is Status.PASS
+    assert result.details["retention"] == 1.0
+    assert result.details["n_universe"] == N_DONORS
+    assert result.details["n_matched"] == N_DONORS
+    assert result.details["universe_source"] == "levels of pre.obs['donor_id']"
+    assert "1.0000" in result.message
+
+
+def test_pseudobulk_pair_without_the_key_fails_naming_the_key():
+    """Seen 1, reverted: a correct aggregation must not read as the loss of every cell."""
+    values = counts()
+    result = check_cell_retention(cell_pre(values), pseudobulk(values), contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "no_shared_obs_ids"
+    assert "obs_aggregated_by" in result.message
+    assert "aggregating step" in result.message
+    # Not reported as ordinary data loss: the message must not read as a measurement.
+    assert "0.0000" not in result.message
+    assert "shapes were not used as evidence" in result.message
+
+
+def test_the_universe_is_the_levels_that_have_rows_not_the_declared_categories():
+    """Convention D: a declared level with no rows is not a level (docs/plan.md)."""
+    values = counts()
+    pre = cell_pre(values)
+    pre.obs["donor_id"] = pd.Categorical(
+        pre.obs["donor_id"], categories=[donor_of(i) for i in range(N_DONORS)] + ["donor_PHANTOM"]
+    )
+    result = check_cell_retention(
+        pre, pseudobulk(values), contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"})
+    )
+
+    assert result.details["n_universe"] == N_DONORS, "a category with no rows must not be a level"
+    assert result.status is Status.PASS
+
+
+# --- Seen 2 and 3: density under aggregation ------------------------------------------------
+
+
+def test_pseudobulk_density_warns_on_the_rise_instead_of_dividing_by_zero():
+    """Seen 2 and 3: the intersection is 0 x 2000, and density *rises* past a one-sided bound."""
+    values = counts()
+    pre, post = cell_pre(values), pseudobulk(values)
+    result = check_density(pre, post, contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"}))
+
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "density_rose"
+    assert result.details["region"] == "whole_shape"
+    assert result.details["region_reason"] == "aggregated"
+    assert result.details["n_shared_obs"] == 0
+    assert result.details["density_change"] > 0.2
+    assert result.details["density_post"] > result.details["density_pre"]
+    assert "one-sided" in result.message
+
+
+def test_an_empty_intersection_without_the_key_still_measures_something():
+    """Seen 2 without a contract to explain it: no ZeroDivisionError, and the reason is named."""
+    values = counts()
+    result = check_density(cell_pre(values), pseudobulk(values), contract_for(BOUNDS))
+
+    assert result.details["region"] == "whole_shape"
+    assert result.details["region_reason"] == "intersection_empty"
+    assert result.details["density_pre"] is not None
+    assert result.status is Status.WARN  # the rise is still reported
+
+
+def test_a_zero_entry_region_has_no_density_rather_than_a_density_of_zero():
+    empty = build(np.zeros((0, N_VARS), dtype=np.float32), obs_names=[])
+    result = check_density(empty, empty, contract_for(BOUNDS))
+
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "region_empty"
+    assert result.details["density_pre"] is None
+
+
+# --- Seen 6: the honest passing case ----------------------------------------------------------
+
+
+def test_a_qc_filter_passes_every_check_that_applies():
+    """Seen 6: 200 of 300 cells, every gene, counts intact. The checks are not merely strict."""
+    values = counts()
+    results = run_diff_checks(cell_pre(values), qc_filter(values, 200), contract_for(BOUNDS))
+
+    judged = [result for result in results if result.id != COUNTS_CONSERVED]
+    assert [result.status for result in judged] == [Status.PASS] * 4, [
+        (result.id, result.status, result.message) for result in results
+    ]
+    # Not an aggregation, so conservation stands down and says so: `protected_layers` has
+    # already compared those same values cell by cell, which is stricter.
+    conserved = record(results, COUNTS_CONSERVED)
+    assert conserved.status is Status.SKIPPED
+    assert conserved.details["reason"] == "key_absent"
+    assert record(results, CELL_RETENTION).details["retention"] == pytest.approx(0.6667, abs=5e-5)
+    assert record(results, GENE_RETENTION).details["retention"] == 1.0
+    assert record(results, DENSITY).details["region"] == "intersection"
+    assert abs(record(results, DENSITY).details["density_change"]) < 0.01
+
+
+def test_a_qc_filter_below_the_bound_fails_cell_retention_only():
+    values = counts()
+    results = run_diff_checks(cell_pre(values), qc_filter(values, 100), contract_for(BOUNDS))
+
+    assert status_of(results, CELL_RETENTION) is Status.FAIL
+    assert record(results, CELL_RETENTION).details["retention"] == pytest.approx(1 / 3, abs=1e-9)
+    assert status_of(results, GENE_RETENTION) is Status.PASS
+    assert status_of(results, PROTECTED_LAYERS) is Status.PASS
+    assert status_of(results, DENSITY) is Status.PASS
+
+
+def test_density_over_the_intersection_ignores_an_hvg_selection():
+    """The reason density is not `nnz`: keeping the densest genes must not read as a loss."""
+    values = counts()
+    kept = np.argsort(np.count_nonzero(values, axis=0))[-200:]
+    post = build(
+        values[:, kept],
+        obs_names=[f"cell_{i}" for i in range(N_OBS)],
+        var_names=[f"gene_{j}" for j in sorted(kept)],
+        layers={"counts": values[:, kept]},
+    )
+    # The fixture must really be the trap: far fewer non-zeros, far higher density of its own.
+    assert view(post.X).count_nonzero() < view(cell_pre(values).X).count_nonzero() / 2
+
+    result = check_density(cell_pre(values), post, contract_for(BOUNDS))
+    assert result.status is Status.PASS
+    assert result.details["region"] == "intersection"
+    assert result.details["density_change"] == pytest.approx(0.0, abs=1e-12)
+
+
+# --- the boundary a user will hit in CI ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("n_genes", "expected"),
+    [(201, Status.PASS), (200, Status.PASS), (199, Status.FAIL)],
+)
+def test_the_gene_retention_bound_is_inclusive(n_genes: int, expected: Status):
+    """200 of 2000 is exactly 0.1: `retention >= min_gene_retention` passes, 199 does not."""
+    values = counts()
+    post = build(
+        values[:, :n_genes],
+        obs_names=[f"cell_{i}" for i in range(N_OBS)],
+        var_names=[f"gene_{j}" for j in range(n_genes)],
+    )
+    result = check_gene_retention(cell_pre(values), post, contract_for(BOUNDS))
+
+    assert result.status is expected
+    assert result.details["retention"] == pytest.approx(n_genes / N_VARS, abs=1e-12)
+
+
+def test_the_density_bound_is_inclusive_too():
+    """A drop of exactly `max_density_drop` passes; the next one along fails."""
+    pre = build(np.ones((10, 10), dtype=np.float32))
+    half = np.ones((10, 10), dtype=np.float32)
+    half[:2] = 0.0  # density 1.00 -> 0.80, a drop of exactly 0.2
+    assert check_density(pre, build(half), contract_for(BOUNDS)).status is Status.PASS
+
+    more = np.ones((10, 10), dtype=np.float32)
+    more[:3] = 0.0
+    dropped = check_density(pre, build(more), contract_for(BOUNDS))
+    assert dropped.status is Status.FAIL
+    assert dropped.details["reason"] == "density_dropped"
+
+
+# --- Seen 4: the protected layer ------------------------------------------------------------------
+
+
+def test_a_log1p_overwrite_in_place_fails_though_every_cheap_property_agrees():
+    """Seen 4, the headline: shape, dtype and non-zero count all survive the destruction."""
+    values = counts()
+    damaged = np.log1p(values).astype(np.float32)
+    pre, post = (
+        cell_pre(values),
+        build(values, donors=[donor_of(i) for i in range(N_OBS)], layers={"counts": damaged}),
+    )
+
+    before, after = view(pre.layers["counts"]), view(post.layers["counts"])
+    assert before.shape == after.shape
+    assert before.dtype == after.dtype
+    assert before.count_nonzero() == after.count_nonzero()
+    # Read straight at the in-memory fixtures: the point is that even the *stored* entry count,
+    # which a cheaper check might compare, is identical across the destruction.
+    assert pre.layers["counts"].data.size == post.layers["counts"].data.size
+
+    result = check_protected_layers(pre, post, contract_for(BOUNDS))
+    assert result.status is Status.FAIL
+    assert result.details["layers"][0]["reason"] == "values_changed"
+    assert result.details["layers"][0]["max_row_sum_difference"] > 1.0
+    assert "counts" in result.message
+
+
+def test_an_untouched_protected_layer_passes():
+    values = counts()
+    pre, post = cell_pre(values), cell_pre(values)
+    result = check_protected_layers(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.PASS
+    assert result.details["layers"][0]["max_row_sum_difference"] == 0.0
+    assert result.details["layers"][0]["reason"] == "unchanged"
+
+
+def test_a_protected_layer_dropped_from_post_fails():
+    values = counts()
+    post = build(values, donors=[donor_of(i) for i in range(N_OBS)])
+    result = check_protected_layers(cell_pre(values), post, contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL
+    assert result.details["layers"][0]["reason"] == "layer_absent_in_post"
+
+
+def test_a_protected_layer_absent_from_pre_is_skipped_not_passed():
+    values = counts()
+    pre = cell_pre(values, with_counts=False)
+    result = check_protected_layers(pre, cell_pre(values), contract_for(BOUNDS))
+
+    assert result.status is Status.SKIPPED, "nothing to protect is not a pass"
+    assert result.details["reason"] == "layers_absent_in_pre"
+    assert "counts" in result.message
+
+
+def test_one_layer_intact_beside_one_absent_from_pre_is_not_a_pass():
+    values = counts()
+    pre = build(values, layers={"counts": values})
+    post = build(values, layers={"counts": values})
+    result = check_protected_layers(
+        pre, post, contract_for({**BOUNDS, "protected_layers": ["counts", "spliced"]})
+    )
+
+    assert result.status is Status.WARN
+    assert "spliced" in result.message
+
+
+@pytest.mark.parametrize(
+    ("label", "damage"),
+    [
+        ("log1p", lambda v: np.log1p(v).astype(np.float32)),
+        ("scalar multiply", lambda v: (v * 2.0).astype(np.float32)),
+        ("one row zeroed", lambda v: np.concatenate([np.zeros((1, v.shape[1]), np.float32), v[1:]])),
+        ("one entry changed", lambda v: _bump(v)),
+    ],
+)
+def test_every_realistic_in_place_overwrite_is_caught(label: str, damage: Any):
+    """G1, swept rather than sampled: each of these must fail, on the same three reductions."""
+    values = counts()
+    pre = build(values, layers={"counts": values})
+    post = build(values, layers={"counts": damage(values)})
+    result = check_protected_layers(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL, f"{label} slipped through"
+    assert result.details["layers"][0]["reason"] == "values_changed"
+
+
+def _bump(values: np.ndarray) -> np.ndarray:
+    """The quietest realistic edit: one count changed by one."""
+    changed = values.copy()
+    row, col = np.argwhere(changed > 0)[0]
+    changed[row, col] += np.float32(1.0)
+    return changed
+
+
+def _protected(pre_values: np.ndarray, post_values: np.ndarray):
+    return check_protected_layers(
+        build(pre_values, layers={"counts": pre_values}),
+        build(post_values, layers={"counts": post_values}),
+        contract_for(BOUNDS),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "move"),
+    [
+        # Every one of these preserves each row's sum, so row sums alone miss all three; each
+        # moves a gene's total, so the column sums catch them.
+        (
+            "two counts between two genes of one cell",
+            lambda a: (a.__setitem__((0, 7), a[0, 7] + 2), a.__setitem__((0, 11), a[0, 11] - 2), a)[-1],
+        ),
+        (
+            "one count in every cell",
+            lambda a: (
+                a.__setitem__((slice(None), 3), a[:, 3] + 1),
+                a.__setitem__((slice(None), 4), a[:, 4] - 1),
+                a,
+            )[-1],
+        ),
+        (
+            "two whole gene columns swapped",
+            lambda a: (a.__setitem__((slice(None), [5, 6]), a[:, [6, 5]]), a)[-1],
+        ),
+    ],
+)
+def test_a_rearrangement_that_moves_a_gene_total_is_caught(name: str, move):
+    """What the row sums miss on their own, the column sums see. Measured, all three."""
+    values = counts()
+    moved = move(values.astype(np.float64).copy())
+    assert np.allclose(values.sum(axis=1), moved.sum(axis=1)), "the fixture must preserve row sums"
+
+    result = _protected(values.astype(np.float64), moved)
+    entry = result.details["layers"][0]
+    assert result.status is Status.FAIL, result.message
+    assert entry["max_row_sum_difference"] == 0.0
+    assert entry["n_columns_with_changed_sum"] >= 2
+
+
+def test_the_shipped_null_aggregation_key_skips_conservation_as_not_an_aggregation():
+    """`obs_aggregated_by: null` is the shipped default and means "not an aggregation"."""
+    values = counts(20, 50)
+    pre, post = build(values, layers={"counts": values}), build(values, layers={"counts": values})
+    result = check_counts_conserved(pre, post, contract_for({**BOUNDS, "obs_aggregated_by": None}))
+
+    assert result.status is Status.SKIPPED
+    assert result.details["reason"] == "not_an_aggregation"
+
+
+def test_a_rearrangement_balanced_on_both_axes_is_the_documented_blind_spot():
+    """G1, rejected in part: these reductions establish "not transformed", not "not moved".
+
+    Pinned as a test so the docstring's admission cannot quietly become untrue in either
+    direction -- if a future change does catch this, the claim must be rewritten. The claim is
+    now narrow: a rearrangement has to balance on *both* axes to survive, which the within-row
+    permutation the first version of this test used does not (see the test above).
+    """
+    # Every value is non-zero and the square's corners move strictly inside the matrix's own
+    # extremes, so the non-zero count and the extrema are blind to it as well -- which is what it
+    # takes. A square drawn on the sparse fixture instead is *caught*, by a zero becoming a one
+    # or by a new minimum, and that is luck rather than coverage.
+    values = np.full((4, 4), 5.0)
+    values[2, 2], values[3, 3] = 1.0, 9.0
+    moved = values.copy()
+    # The closed `+1 -1 / -1 +1` square: two rows and two columns, every sum unchanged.
+    moved[0, 0] += 1.0
+    moved[0, 1] -= 1.0
+    moved[1, 0] -= 1.0
+    moved[1, 1] += 1.0
+    assert not np.array_equal(values, moved)
+    assert np.allclose(values.sum(axis=0), moved.sum(axis=0))
+    assert np.allclose(values.sum(axis=1), moved.sum(axis=1))
+    assert np.count_nonzero(values) == np.count_nonzero(moved)
+    assert (values.min(), values.max()) == (moved.min(), moved.max())
+
+    result = _protected(values, moved)
+    entry = result.details["layers"][0]
+    assert result.status is Status.PASS
+    assert entry["max_row_sum_difference"] == 0.0
+    assert entry["max_column_sum_difference"] == 0.0
+
+
+def test_a_dtype_widening_with_identical_values_is_not_a_change():
+    values = counts()
+    pre = build(values, layers={"counts": values})
+    post = build(values, layers={"counts": values.astype(np.float64)})
+    result = check_protected_layers(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.PASS
+    assert result.details["layers"][0]["dtype_pre"] != result.details["layers"][0]["dtype_post"]
+
+
+def test_a_filtered_layer_is_compared_over_the_cells_that_survived():
+    """A QC filter drops rows from `counts` and has preserved it: the region is what matters."""
+    values = counts()
+    pre = build(values, layers={"counts": values})
+    post = build(values[:100], obs_names=[f"cell_{i}" for i in range(100)], layers={"counts": values[:100]})
+    result = check_protected_layers(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.PASS
+    entry = result.details["layers"][0]
+    assert entry["shape_pre"] != entry["shape_post"], "the shapes really do differ"
+    assert entry["n_rows_compared"] == 100
+
+
+def test_a_filtered_layer_whose_surviving_values_changed_still_fails():
+    """The region is narrower, not softer: damage inside it is caught all the same."""
+    values = counts()
+    damaged = np.log1p(values[:100]).astype(np.float32)
+    pre = build(values, layers={"counts": values})
+    post = build(values[:100], obs_names=[f"cell_{i}" for i in range(100)], layers={"counts": damaged})
+    result = check_protected_layers(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL
+    assert result.details["layers"][0]["reason"] == "values_changed"
+
+
+def test_a_reordered_layer_is_not_a_change():
+    """Row sums are aligned by obs id, so a step that reshuffled what it kept is not damage."""
+    values = counts(50, 80)
+    order = list(range(49, -1, -1))
+    pre = build(values, layers={"counts": values})
+    post = build(values[order], obs_names=[f"cell_{i}" for i in order], layers={"counts": values[order]})
+
+    assert check_protected_layers(pre, post, contract_for(BOUNDS)).status is Status.PASS
+
+
+def test_a_layer_present_in_both_but_sharing_no_cell_is_not_judged():
+    """Under an aggregation there is no pair of values to compare, so none is invented."""
+    values = counts()
+    post = pseudobulk(values)
+    key = {**BOUNDS, "obs_aggregated_by": "donor_id"}
+    aggregated = check_protected_layers(cell_pre(values), post, contract_for(key))
+    assert aggregated.status is Status.SKIPPED
+    assert aggregated.details["reason"] == "not_comparable_under_aggregation"
+
+    unexplained = check_protected_layers(cell_pre(values), post, contract_for(BOUNDS))
+    assert unexplained.status is Status.WARN
+    assert unexplained.details["layers"][0]["reason"] == "no_shared_ids"
+
+
+def test_a_protected_layer_dropped_by_an_aggregating_step_still_fails():
+    values = counts()
+    post = build(pseudobulk_values(values), obs_names=sorted({donor_of(i) for i in range(N_OBS)}))
+    result = check_protected_layers(
+        cell_pre(values), post, contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"})
+    )
+
+    assert result.status is Status.FAIL
+    assert result.details["layers"][0]["reason"] == "layer_absent_in_post"
+
+
+# --- Seen 5: the row from nowhere --------------------------------------------------------------
+
+
+def test_a_post_id_outside_the_universe_fails_at_nine_tenths_retention():
+    """Seen 5: retention 0.9000 passes a 0.5 bound while a row exists that came from nowhere."""
+    values = counts()
+    groups = [donor_of(i) for i in range(N_DONORS - 1)] + ["donor_NOT_IN_PRE"]
+    post = pseudobulk(values, groups=groups)
+    result = check_cell_retention(
+        cell_pre(values), post, contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"})
+    )
+
+    assert result.details["retention"] == pytest.approx(0.9, abs=1e-12)
+    assert result.details["retention"] > BOUNDS["min_cell_retention"]
+    assert result.status is Status.FAIL
+    assert result.details["n_post_absent_from_universe"] == 1
+    assert "donor_NOT_IN_PRE" in result.message
+
+
+def test_a_post_gene_from_nowhere_fails_too():
+    values = counts()
+    post = build(
+        values,
+        obs_names=[f"cell_{i}" for i in range(N_OBS)],
+        var_names=[f"gene_{j}" for j in range(N_VARS - 1)] + ["gene_INVENTED"],
+    )
+    result = check_gene_retention(cell_pre(values), post, contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL
+    assert "gene_INVENTED" in result.message
+
+
+# --- the contract itself -----------------------------------------------------------------------
+
+
+def test_an_aggregation_key_naming_a_missing_column_fails_about_the_contract():
+    values = counts()
+    result = check_cell_retention(
+        cell_pre(values), pseudobulk(values), contract_for({**BOUNDS, "obs_aggregated_by": "sample_id"})
+    )
+
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "aggregation_column_absent"
+    assert "sample_id" in result.message
+    assert "donor_id" in result.message, "the columns pre does have are named"
+
+
+def test_an_aggregation_key_that_is_not_a_column_name_fails():
+    values = counts()
+    result = check_cell_retention(
+        cell_pre(values), pseudobulk(values), contract_for({**BOUNDS, "obs_aggregated_by": 7})
+    )
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "aggregation_key_unusable"
+
+
+def test_no_diff_section_skips_every_check_with_reasons():
+    values = counts()
+    results = run_diff_checks(cell_pre(values), qc_filter(values, 200), contract_for(None))
+
+    assert sorted(result.id for result in results) == sorted(DIFF_CHECK_IDS)
+    assert all(result.status is Status.SKIPPED for result in results)
+    assert {result.details["reason"] for result in results} == {"section_absent"}
+
+
+def test_an_empty_diff_section_skips_each_check_by_key():
+    values = counts()
+    results = run_diff_checks(cell_pre(values), qc_filter(values, 200), contract_for({}))
+
+    assert all(result.status is Status.SKIPPED for result in results)
+    assert {result.details["reason"] for result in results} == {"key_absent"}
+
+
+@pytest.mark.parametrize(
+    ("check", "key"),
+    [
+        (check_cell_retention, "min_cell_retention"),
+        (check_gene_retention, "min_gene_retention"),
+        (check_density, "max_density_drop"),
+    ],
+)
+def test_a_bound_that_is_not_a_number_judges_nothing(check: Any, key: str):
+    values = counts()
+    result = check(cell_pre(values), qc_filter(values, 200), contract_for({**BOUNDS, key: "tight"}))
+
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "threshold_unusable"
+
+
+def test_protected_layers_that_is_not_a_list_judges_nothing():
+    values = counts()
+    result = check_protected_layers(
+        cell_pre(values), cell_pre(values), contract_for({**BOUNDS, "protected_layers": "counts"})
+    )
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "protected_layers_unusable"
+
+
+def test_an_empty_protected_layers_list_is_skipped():
+    values = counts()
+    result = check_protected_layers(
+        cell_pre(values), cell_pre(values), contract_for({**BOUNDS, "protected_layers": []})
+    )
+    assert result.status is Status.SKIPPED
+    assert result.details["reason"] == "nothing_declared"
+
+
+def test_an_aggregation_column_with_no_values_leaves_retention_undefined():
+    values = counts(20, 50)
+    pre = build(values, donors=[None] * 20, layers={"counts": values})
+    result = check_cell_retention(
+        pre, pseudobulk(values), contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"})
+    )
+
+    assert result.status is Status.WARN, "no denominator is neither a pass nor a fail"
+    assert result.details["reason"] == "universe_empty"
+    assert result.details["n_null_in_aggregation_column"] == 20
+
+
+def test_an_empty_post_is_loss_and_never_reads_as_aggregation():
+    values = counts(20, 50)
+    pre = build(values, donors=[donor_of(i) for i in range(20)])
+    empty = build(
+        np.zeros((0, 50), dtype=np.float32), obs_names=[], var_names=[f"gene_{j}" for j in range(50)]
+    )
+    result = check_cell_retention(pre, empty, contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "post_axis_empty"
+    assert "aggregation" in result.message
+
+
+def test_a_post_whose_gene_ids_all_differ_fails_without_inventing_a_reason():
+    values = counts(20, 50)
+    post = build(
+        values, obs_names=[f"cell_{i}" for i in range(20)], var_names=[f"ENSG{j:05d}" for j in range(50)]
+    )
+    result = check_gene_retention(build(values), post, contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "no_shared_var_ids"
+    assert "obs_aggregated_by" not in result.message, "there is no aggregating key for genes"
+
+
+# --- the same verdicts whatever the storage --------------------------------------------------
+
+
+def test_every_check_agrees_between_a_backed_pair_and_an_in_memory_pair(tmp_path: Path):
+    """The whole reason matrices go through the adapter: a backed `X` has almost no API."""
+    values = counts()
+    pre_mem, post_mem = cell_pre(values), qc_filter(values, 200)
+    pre_path = write(pre_mem, tmp_path / "pre.h5ad")
+    post_path = write(post_mem, tmp_path / "post.h5ad")
+    contract = contract_for(BOUNDS)
+
+    in_memory = run_diff_checks(pre_mem, post_mem, contract)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        backed_pre = anndata.read_h5ad(pre_path, backed="r")
+        backed_post = anndata.read_h5ad(post_path, backed="r")
+    try:
+        assert view(backed_pre.X).is_backed, "the fixture must really be backed"
+        backed = run_diff_checks(backed_pre, backed_post, contract)
+    finally:
+        backed_pre.file.close()
+        backed_post.file.close()
+
+    assert [(r.id, r.status) for r in backed] == [(r.id, r.status) for r in in_memory]
+    for left, right in zip(backed, in_memory, strict=True):
+        for field in ("retention", "density_pre", "density_post", "n_nonzero_pre", "n_nonzero_post"):
+            if field in left.details or field in right.details:
+                assert left.details.get(field) == right.details.get(field), (left.id, field)
+
+
+def test_a_backed_pseudobulk_pair_agrees_too(tmp_path: Path):
+    """The aggregation path reads whole matrices rather than a region; both must be backed-safe."""
+    values = counts()
+    pre_mem, post_mem = cell_pre(values), pseudobulk(values)
+    contract = contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"})
+    pre_path = write(pre_mem, tmp_path / "pre.h5ad")
+    post_path = write(post_mem, tmp_path / "post.h5ad")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        backed_pre = anndata.read_h5ad(pre_path, backed="r")
+        backed_post = anndata.read_h5ad(post_path, backed="r")
+    try:
+        backed = run_diff_checks(backed_pre, backed_post, contract)
+    finally:
+        backed_pre.file.close()
+        backed_post.file.close()
+
+    assert [(r.id, r.status) for r in backed] == [
+        (r.id, r.status) for r in run_diff_checks(pre_mem, post_mem, contract)
+    ]
+
+
+def test_a_sparse_pre_against_a_dense_post_gives_identical_verdicts():
+    """Same values, two storage formats: every verdict and every number must match."""
+    values = counts()
+    kept = values[:200]
+    contract = contract_for(BOUNDS)
+
+    sparse_pair = run_diff_checks(
+        build(values, donors=[donor_of(i) for i in range(N_OBS)], layers={"counts": values}),
+        build(kept, obs_names=[f"cell_{i}" for i in range(200)], layers={"counts": kept}),
+        contract,
+    )
+    mixed_pair = run_diff_checks(
+        build(values, donors=[donor_of(i) for i in range(N_OBS)], layers={"counts": values}),
+        build(kept, obs_names=[f"cell_{i}" for i in range(200)], layers={"counts": kept}, as_sparse=False),
+        contract,
+    )
+
+    assert [(r.id, r.status) for r in mixed_pair] == [(r.id, r.status) for r in sparse_pair]
+    assert (
+        record(mixed_pair, DENSITY).details["density_post"]
+        == record(sparse_pair, DENSITY).details["density_post"]
+    )
+    assert record(mixed_pair, PROTECTED_LAYERS).details["layers"][0]["max_row_sum_difference"] == 0.0
+
+
+def test_a_csc_pre_is_read_the_same_way_as_a_csr_one():
+    values = counts(60, 80)
+    kept = values[:40]
+    contract = contract_for(BOUNDS)
+    csr_pre = build(values, layers={"counts": values})
+    csc_pre = build(values, layers={"counts": values})
+    csc_pre.X = sp.csc_matrix(values)
+    post = build(kept, obs_names=[f"cell_{i}" for i in range(40)], layers={"counts": kept})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", sp.SparseEfficiencyWarning)
+        from_csc = run_diff_checks(csc_pre, post, contract)
+
+    assert [(r.id, r.status) for r in from_csc] == [
+        (r.id, r.status) for r in run_diff_checks(csr_pre, post, contract)
+    ]
+    assert (
+        record(from_csc, DENSITY).details["density_pre"]
+        == record(run_diff_checks(csr_pre, post, contract), DENSITY).details["density_pre"]
+    )
+
+
+# --- order is the caller's ---------------------------------------------------------------------
+
+
+def test_the_reversed_call_asks_the_reverse_question():
+    """`diff post pre` is a different question; nothing reorders the arguments."""
+    values = counts()
+    pre, post = cell_pre(values), qc_filter(values, 200)
+    contract = contract_for(BOUNDS)
+
+    forward = run_diff_checks(pre, post, contract)
+    reverse = run_diff_checks(post, pre, contract)
+
+    assert record(forward, CELL_RETENTION).details["retention"] == pytest.approx(200 / 300, abs=1e-12)
+    # The reverse direction retains all 200 of its universe, and finds 100 ids from nowhere.
+    reversed_cells = record(reverse, CELL_RETENTION)
+    assert reversed_cells.details["retention"] == 1.0
+    assert reversed_cells.details["n_universe"] == 200
+    assert reversed_cells.details["n_post_absent_from_universe"] == 100
+    assert reversed_cells.status is Status.FAIL
+    assert status_of(forward, CELL_RETENTION) is Status.PASS
+
+
+# --- the runner and the independence of the checks --------------------------------------------
+
+
+def test_each_check_gives_the_same_record_alone_as_in_the_runner():
+    """G4: they are independent -- none needs another's result."""
+    values = counts()
+    pre, post = cell_pre(values), pseudobulk(values)
+    contract = contract_for({**BOUNDS, "obs_aggregated_by": "donor_id"})
+
+    together = run_diff_checks(pre, post, contract)
+    alone = [
+        check(pre, post, contract)
+        for check in (
+            check_cell_retention,
+            check_gene_retention,
+            check_protected_layers,
+            check_density,
+            check_counts_conserved,
+        )
+    ]
+    assert sorted((r.id, r.status, r.message) for r in alone) == sorted(
+        (r.id, r.status, r.message) for r in together
+    )
+
+
+def test_the_runner_refuses_a_check_that_reports_a_foreign_id():
+    from scguard.checks import CheckRegistryError
+    from scguard.results import CheckResult
+
+    def rogue(pre: Any, post: Any, contract: Any) -> CheckResult:
+        return CheckResult("diff.invented", Status.PASS, "", {})
+
+    with pytest.raises(CheckRegistryError):
+        run_diff_checks(build(counts(4, 4)), build(counts(4, 4)), contract_for(BOUNDS), checks=[rogue])
+
+
+def test_the_runner_reports_every_registered_diff_id():
+    values = counts(20, 50)
+    results = run_diff_checks(build(values), build(values), contract_for(BOUNDS))
+    assert sorted(result.id for result in results) == sorted(DIFF_CHECK_IDS)
+
+
+# --- the CLI ------------------------------------------------------------------------------------
+
+
+def run_cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    code = main(argv)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+@pytest.fixture
+def written_pair(tmp_path: Path):
+    """A pre/post pair on disk, plus a contract file. Returns `(pre, post, contract)` paths."""
+
+    def _write(
+        post: anndata.AnnData, diff: Mapping[str, Any] | None = None, *, values: np.ndarray | None = None
+    ):
+        values = counts() if values is None else values
+        pre_path = write(cell_pre(values), tmp_path / "pre.h5ad")
+        post_path = write(post, tmp_path / "post.h5ad")
+        contract_path = tmp_path / "contract.yaml"
+        body = {"version": 1, "diff": dict(BOUNDS if diff is None else diff)}
+        contract_path.write_text(yaml.safe_dump(body, sort_keys=True), encoding="utf-8")
+        return pre_path, post_path, contract_path
+
+    return _write
+
+
+def test_the_cli_exits_zero_on_a_clean_step(written_pair, capsys):
+    values = counts()
+    pre, post, contract = written_pair(qc_filter(values, 200), values=values)
+    code, out, err = run_cli(["diff", str(pre), str(post), "--contract", str(contract)], capsys)
+
+    assert code == 0, err
+    assert diff_summary_line(passed=4) in out
+    assert "->" in out.splitlines()[0]
+
+
+def test_the_cli_exits_one_and_names_the_key_on_an_unexplained_aggregation(written_pair, capsys):
+    values = counts()
+    pre, post, contract = written_pair(pseudobulk(values), values=values)
+    code, out, _ = run_cli(["diff", str(pre), str(post), "--contract", str(contract)], capsys)
+
+    assert code == 1
+    assert "obs_aggregated_by" in out
+    assert "FAIL" in out
+
+
+def test_the_cli_json_envelope_carries_the_four_records(written_pair, capsys):
+    import json
+
+    values = counts()
+    pre, post, contract = written_pair(
+        pseudobulk(values), {**BOUNDS, "obs_aggregated_by": "donor_id"}, values=values
+    )
+    code, out, _ = run_cli(["diff", str(pre), str(post), "--contract", str(contract), "--json"], capsys)
+
+    envelope = json.loads(out)
+    assert code == envelope["exit_code"]
+    assert [entry["id"] for entry in envelope["checks"]] == sorted(DIFF_CHECK_IDS)
+    assert envelope["counts"]["warn"] == 1  # the density rise
+    assert envelope["target"] == f"{pre} -> {post}"
+
+
+def test_the_cli_promotes_the_density_rise_under_strict(written_pair, capsys):
+    values = counts()
+    pre, post, contract = written_pair(
+        pseudobulk(values), {**BOUNDS, "obs_aggregated_by": "donor_id"}, values=values
+    )
+    code, out, _ = run_cli(["diff", str(pre), str(post), "--contract", str(contract), "--strict"], capsys)
+
+    assert code == 1
+    assert "warnings were promoted" in out
+
+
+def test_the_cli_never_writes_to_either_file(written_pair, capsys):
+    values = counts()
+    pre, post, contract = written_pair(pseudobulk(values), values=values)
+    before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (pre, post)}
+
+    run_cli(["diff", str(pre), str(post), "--contract", str(contract)], capsys)
+
+    assert {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (pre, post)} == before
+
+
+def test_the_cli_is_deterministic_across_two_runs(written_pair, capsys):
+    values = counts()
+    pre, post, contract = written_pair(qc_filter(values, 200), values=values)
+    argv = ["diff", str(pre), str(post), "--contract", str(contract), "--json"]
+
+    first = run_cli(argv, capsys)
+    assert run_cli(argv, capsys) == first
+
+
+def test_a_missing_post_file_exits_two(written_pair, tmp_path: Path, capsys):
+    values = counts()
+    pre, _post, contract = written_pair(qc_filter(values, 200), values=values)
+    code, out, err = run_cli(
+        ["diff", str(pre), str(tmp_path / "absent.h5ad"), "--contract", str(contract)], capsys
+    )
+
+    assert code == 2
+    assert out == ""
+    assert "absent.h5ad" in err
+
+
+def test_diff_help_does_not_need_a_file(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        main(["diff", "--help"])
+    assert excinfo.value.code == 0
+    assert "PRE.H5AD" in capsys.readouterr().out
+
+
+# --- diff.counts_conserved: the step nothing else judges -------------------------------------
+
+AGG: dict[str, Any] = {**BOUNDS, "obs_aggregated_by": "donor_id"}
+
+
+def grouped(rows: np.ndarray, *, groups: Sequence[str] | None = None) -> anndata.AnnData:
+    """A post file whose rows are groups, from totals a test computed itself."""
+    names = sorted({donor_of(i) for i in range(N_OBS)}) if groups is None else list(groups)
+    return build(rows, obs_names=names, layers={"counts": rows})
+
+
+def test_a_correct_pseudobulk_conserves_every_gene_total():
+    values = counts()
+    result = check_counts_conserved(cell_pre(values), pseudobulk(values), contract_for(AGG))
+
+    assert result.status is Status.PASS, result.message
+    assert result.details["n_cells_counted"] == N_OBS
+    assert result.details["n_groups_matched"] == N_DONORS
+    assert result.details["cells_per_group"] == pytest.approx(N_OBS / N_DONORS)
+    entry = result.details["layers"][0]
+    assert entry["n_genes_with_changed_sum"] == 0
+    assert entry["total_pre"] == pytest.approx(entry["total_post"], rel=1e-12)
+
+
+def test_a_mean_where_a_sum_was_meant_fails_conservation():
+    """docs/plan.md's headline bug. Every other check in the tool reads this as correct."""
+    values = counts()
+    per_group = N_OBS / N_DONORS
+    post = grouped(pseudobulk_values(values) / per_group)
+    pre = cell_pre(values)
+
+    conserved = check_counts_conserved(pre, post, contract_for(AGG))
+    assert conserved.status is Status.FAIL
+    entry = conserved.details["layers"][0]
+    assert entry["reason"] == "counts_not_conserved"
+    assert entry["n_genes_with_changed_sum"] == N_VARS
+    assert entry["total_ratio"] == pytest.approx(1 / per_group, rel=1e-6)
+    assert "mean where a sum was meant" in conserved.message
+
+    # ... and the measured reason it is needed: nothing else moves.
+    others = [
+        check(pre, post, contract_for(AGG))
+        for check in (check_cell_retention, check_gene_retention, check_protected_layers)
+    ]
+    assert [result.status for result in others] == [Status.PASS, Status.PASS, Status.SKIPPED]
+
+
+def test_every_cell_counted_twice_fails_conservation():
+    values = counts()
+    result = check_counts_conserved(
+        cell_pre(values), grouped(pseudobulk_values(values) * 2.0), contract_for(AGG)
+    )
+
+    assert result.status is Status.FAIL
+    assert result.details["layers"][0]["total_ratio"] == pytest.approx(2.0, rel=1e-9)
+    assert "counted 2 times" in result.message
+
+
+def test_one_cell_left_out_of_its_group_fails_conservation():
+    """The quietest of the four: one of 300 cells missing from one of ten groups."""
+    values = counts()
+    rows = pseudobulk_values(values)
+    rows[0] -= values[0]  # cell_0 belongs to donor_0, which sorts first
+    result = check_counts_conserved(cell_pre(values), grouped(rows), contract_for(AGG))
+
+    assert result.status is Status.FAIL
+    entry = result.details["layers"][0]
+    assert 0 < entry["n_genes_with_changed_sum"] < N_VARS
+    assert entry["max_column_sum_relative_difference"] > 1e-3
+
+
+def test_a_nan_introduced_by_the_aggregation_fails_conservation():
+    """A `nan` on one side only is a change, and is named as one."""
+    values = counts()
+    rows = pseudobulk_values(values).astype(np.float64)
+    rows[0, 0] = np.nan
+    result = check_counts_conserved(cell_pre(values), grouped(rows), contract_for(AGG))
+
+    assert result.status is Status.FAIL
+    entry = result.details["layers"][0]
+    assert entry["n_genes_nan_in_one"] == 1
+    assert entry["n_genes_nan_in_both"] == 0
+    assert "NaN total on exactly one side" in result.message
+
+
+def test_a_group_the_step_dropped_is_not_conservation_s_verdict():
+    """Independence: a lost donor is `diff.cell_retention`'s business, and is judged once."""
+    values = counts()
+    names = sorted({donor_of(i) for i in range(N_OBS)})[:-1]
+    post = grouped(pseudobulk_values(values, groups=names), groups=names)
+    pre = cell_pre(values)
+
+    conserved = check_counts_conserved(pre, post, contract_for(AGG))
+    assert conserved.status is Status.PASS, conserved.message
+    assert conserved.details["n_groups_matched"] == N_DONORS - 1
+    assert conserved.details["n_cells_counted"] < N_OBS
+    assert check_cell_retention(pre, post, contract_for(AGG)).details["retention"] == pytest.approx(0.9)
+
+
+def test_cells_with_no_group_label_are_left_out_of_the_totals():
+    values = counts(20, 50)
+    donors = ["donor_0"] * 10 + [None] * 10
+    pre = build(values, donors=donors, layers={"counts": values})
+    rows = values[:10].sum(axis=0, keepdims=True)
+    post = build(rows, obs_names=["donor_0"], layers={"counts": rows})
+
+    result = check_counts_conserved(pre, post, contract_for(AGG))
+    assert result.status is Status.PASS, result.message
+    assert result.details["n_cells_counted"] == 10
+    assert result.details["n_null_in_aggregation_column"] == 10
+
+
+def test_conservation_skips_when_no_layer_is_declared():
+    values = counts(20, 50)
+    result = check_counts_conserved(
+        cell_pre(values), pseudobulk(counts()), contract_for({**AGG, "protected_layers": []})
+    )
+    assert result.status is Status.SKIPPED
+    assert result.details["reason"] == "nothing_declared"
+
+
+def test_conservation_warns_when_protected_layers_is_not_a_list():
+    result = check_counts_conserved(
+        cell_pre(counts()), pseudobulk(counts()), contract_for({**AGG, "protected_layers": "counts"})
+    )
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "protected_layers_unusable"
+
+
+def test_conservation_warns_when_the_key_is_not_a_column():
+    values = counts()
+    result = check_counts_conserved(
+        cell_pre(values), pseudobulk(values), contract_for({**BOUNDS, "obs_aggregated_by": "batch"})
+    )
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "aggregation_key_unusable"
+    assert "'batch'" in result.message
+
+
+def test_conservation_warns_when_no_post_id_matches_a_level():
+    values = counts()
+    post = grouped(pseudobulk_values(values), groups=[f"cluster_{i}" for i in range(N_DONORS)])
+    result = check_counts_conserved(cell_pre(values), post, contract_for(AGG))
+
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "no_matched_levels"
+    assert result.details["n_groups_matched"] == 0
+
+
+def test_conservation_skips_when_the_layer_is_absent_from_pre():
+    values = counts()
+    pre = cell_pre(values, with_counts=False)
+    result = check_counts_conserved(pre, pseudobulk(values), contract_for(AGG))
+
+    assert result.status is Status.SKIPPED
+    assert result.details["reason"] == "layers_absent"
+    assert result.details["layers"][0]["reason"] == "layer_absent_in_pre"
+
+
+def test_conservation_warns_when_a_layer_passed_and_another_was_not_summed():
+    values = counts()
+    pre, post = cell_pre(values), pseudobulk(values)
+    result = check_counts_conserved(
+        pre, post, contract_for({**AGG, "protected_layers": ["counts", "spliced"]})
+    )
+
+    assert result.status is Status.WARN
+    assert "spliced" in result.message
+
+
+def test_the_mean_bug_exits_one_through_the_cli(written_pair, capsys):
+    values = counts()
+    post = grouped(pseudobulk_values(values) / (N_OBS / N_DONORS))
+    pre, post_path, contract = written_pair(post, AGG, values=values)
+    code, out, err = run_cli(["diff", str(pre), str(post_path), "--contract", str(contract)], capsys)
+
+    assert code == 1, err
+    assert "counts_conserved" in out
+    assert diff_summary_line(failed=1, warned=1, passed=2) in out
+
+
+# --- NaN, and the region a check cannot establish ---------------------------------------------
+
+
+def test_a_nan_in_the_same_cell_of_both_files_is_not_a_change():
+    """`integrity.no_nonfinite` under `scguard check` is where a NaN is a verdict, not here."""
+    values = counts(20, 50).astype(np.float64)
+    values[3, 4] = np.nan
+    result = check_protected_layers(
+        build(values, layers={"counts": values}),
+        build(values, layers={"counts": values}),
+        contract_for(BOUNDS),
+    )
+    entry = result.details["layers"][0]
+
+    assert result.status is Status.PASS, result.message
+    assert entry["n_rows_nan_in_both"] == 1
+    assert entry["n_rows_nan_in_one"] == 0
+    # The reported maximum covers the comparable entries only, so it can never read `nan` beside
+    # "nothing changed" -- the self-contradiction this pins against.
+    assert entry["max_row_sum_difference"] == 0.0
+    assert entry["max_column_sum_difference"] == 0.0
+
+
+def test_a_nan_on_one_side_only_is_a_change():
+    values = counts(20, 50).astype(np.float64)
+    damaged = values.copy()
+    damaged[3, 4] = np.nan
+    result = check_protected_layers(
+        build(values, layers={"counts": values}),
+        build(damaged, layers={"counts": damaged}),
+        contract_for(BOUNDS),
+    )
+    entry = result.details["layers"][0]
+
+    assert result.status is Status.FAIL
+    assert entry["n_rows_nan_in_one"] == 1
+    assert entry["n_rows_nan_in_both"] == 0
+
+
+def test_density_warns_rather_than_passing_when_no_id_is_shared():
+    """A density over two different regions is not a comparison, so neither verdict is earned."""
+    values = counts(20, 50)
+    pre = build(values, obs_names=[f"cell_{i}" for i in range(20)])
+    post = build(values, obs_names=[f"other_{i}" for i in range(20)])
+    result = check_density(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "region_not_comparable"
+    assert result.details["region_reason"] == "intersection_empty"
+    assert result.details["density_pre"] == result.details["density_post"]
+    assert "not comparable" in result.message
+
+
+def test_density_warns_when_x_cannot_be_read():
+    values = counts(20, 50)
+    pre = build(values)
+    post = build(values)
+    post.X = None
+    result = check_density(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "matrix_unreadable"
+    assert "X is absent" in result.message
+
+
+def test_an_unreadable_layer_warns_and_is_named():
+    """anndata itself refuses a layer `scguard.matrix` cannot read, so the branch is unit-tested.
+
+    Assigning a LIL layer raises `ValueError: Only CSR and CSC matrices are supported` and a 3-D
+    array is refused too, which is why this uses a stand-in rather than a written file: the
+    branch exists for a file some other writer produced, and must not crash when it arrives.
+    """
+
+    class _Stub:
+        def __init__(self) -> None:
+            self.obs_names = [f"cell_{i}" for i in range(2)]
+            self.var_names = [f"gene_{j}" for j in range(2)]
+            self.layers = {"counts": np.zeros((2, 2, 2))}
+
+    stub = _Stub()
+    result = check_protected_layers(stub, stub, contract_for(BOUNDS))
+    entry = result.details["layers"][0]
+
+    assert result.status is Status.WARN
+    assert entry["reason"] == "layer_unreadable"
+    assert "dimensions" in entry["error"]
+
+
+def test_a_backed_file_materialises_its_layers():
+    """Measured, and relied on: in backed mode only `X` is backed, layers come back as CSR.
+
+    Pinned because `diff.protected_layers` reads layers and would otherwise have an untested
+    backed path; if a later anndata backs them too, this test is where that shows up.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = write(cell_pre(counts(20, 50)), Path(directory) / "pre.h5ad")
+        backed = anndata.read_h5ad(path, backed="r")
+        try:
+            assert view(backed.X).is_backed, "the fixture must really be backed"
+            assert sp.issparse(backed.layers["counts"]), "a backed layer is a real sparse matrix"
+            assert not view(backed.layers["counts"]).is_backed
+        finally:
+            backed.file.close()
