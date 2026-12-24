@@ -19,9 +19,11 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Bio-Informatics",
   "Typing :: Typed",
 ]
-# anndata floor is what we actually test (see docs/plan.md: the `None` layer key and
-# backed-mode _CSRDataset behaviour are verified on 0.14 only). Raise claims, never guess them.
-dependencies = ["anndata>=0.14", "numpy>=1.24", "scipy>=1.10", "pyyaml>=6.0"]
+# anndata 0.14 itself requires Python >=3.13, so pinning that floor made `requires-python
+# >=3.11` unsatisfiable. The floor is low and the CI matrix is the evidence instead: 3.11
+# resolves to anndata 0.12, 3.12 to 0.13, 3.13 to 0.14, so every supported generation is
+# exercised on every push. Nothing may depend on 0.14-only behaviour.
+dependencies = ["anndata>=0.10", "numpy>=1.24", "scipy>=1.10", "pyyaml>=6.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6"]

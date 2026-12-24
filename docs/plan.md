@@ -102,6 +102,8 @@ representation:
   raw_counts:
     max_fractional_entries: 0.0   # fraction of entries with |x - round(x)| > 0
   log_normalized:
+    base: auto                # auto | e | 2 | 10   -- log2(CPM+1) is real, see below
+    target: auto              # auto | 1e4 | 1e6 | any number
     row_sum_cv_max: 0.01      # primary test; see below
     value_max: 50             # sanity bound only
   scaled:
@@ -117,6 +119,7 @@ split:
   min_groups_per_stratum: 2
 
 diff:
+  obs_aggregated_by: null     # e.g. donor_id -- post is pseudobulk, not a cell subset
   min_cell_retention: 0.5
   min_gene_retention: 0.1
   protected_layers: [counts]
@@ -202,6 +205,48 @@ everything else rather than passed as flags.
 Portal/ontology curation schemas; biological correctness; plots and HTML reports; a plugin
 framework; auto-fixing anything; writing to the input file.
 
+## The pipeline this is built against
+
+Answered by the user, 2026-12-23, and it narrows v1 usefully:
+
+> Raw counts -> pseudobulk sums -> TMM + voom. No single-cell normalization anywhere, and a
+> normalized input raises an error. [...] plain `log2(CPM + 1)` does appear, but only in the
+> expression-level features (gene-abundance percentiles), never in the DE path.
+
+Three consequences.
+
+**`raw_counts` is the main path, and `scaled` is nearly dead weight.** Nothing is ever stored
+normalised, so `X: raw_counts` is what almost every contract will say. Per-cell size factors never
+appear, so the `scaled` kind stays in the design but moves to the back of stage 2b.
+
+**The log detector cannot assume natural log or CP10K.** The feature tables hold `log2(CPM + 1)`,
+whose inverse is `2**x - 1` against a target of 1e6, not `expm1` against 1e4. A detector hardwired
+to `expm1` would compute a meaningless row sum and report a confident wrong answer on the one
+log-normalised matrix that actually exists here. Hence `base` and `target` in the contract, with
+`auto` trying each base and taking the one that minimises the row-sum CV — which keeps the test
+self-calibrating rather than adding two more numbers to guess.
+
+**The real step boundary is pseudobulk aggregation, and `diff` as drafted would false-fail on it.**
+Across `cells -> pseudobulk sums` every `obs_name` changes, so cell retention is not just wrong but
+meaningless: a correct aggregation would report as near-total cell loss. With `obs_aggregated_by:
+donor_id`, `diff` instead checks what aggregation must preserve:
+
+- **column sums are conserved exactly** — the sum of each gene over all cells equals the sum over
+  all pseudobulk rows. This is the strongest check in the whole tool: exact, needs no threshold,
+  and it catches a wrong `groupby` key, a dropped group, a double-counted cell, and the classic
+  mean-where-sum-was-meant (which conserves nothing and is invisible downstream because TMM
+  rescales it back to something plausible);
+- one output row per group present in the input, none extra, none missing;
+- gene ids retained;
+- no `NaN` introduced.
+
+Count conservation is a check their pipeline can use on its real step, which no threshold-based
+check here can claim, so it goes in stage 4 first rather than last.
+
+A fourth, smaller point: because the pipeline raises on normalised input, scguard's value at that
+boundary is not preventing a crash but naming it — "X looks log-normalised (base 2, target 1e6,
+row-sum CV 0.000000); the DE path expects raw counts" instead of a traceback from inside edgeR.
+
 ## Threshold calibration status
 
 Every numeric default above is **uncalibrated** and documented as such in the README. That is
@@ -211,9 +256,11 @@ reports a fraction rather than enforcing a guessed tolerance. Known gap: pipelin
 legitimately emit fractional counts (alevin/kallisto EM, SoupX, decontX, CellBender) would fail a
 `raw_counts` declaration, which is why `max_fractional_entries` is a fraction the user can raise.
 
-What real data would buy, when it is available: confirmation that the three representation kinds
-cover what is actually produced (Pearson residuals and SCTransform output are negative-valued and
-fit none of them), that `obs` is shaped as assumed, and one end-to-end run on a real file.
+The open question -- whether the three representation kinds cover what is actually produced -- was
+answered in words instead of with data (see above): raw counts throughout, plus `log2(CPM + 1)` in
+the feature tables. Pearson residuals and SCTransform output do not arise, so the negative-valued
+case stays out of v1. What is still worth one real file, late in stage 4: an end-to-end run over a
+genuine pseudobulk step, to confirm count conservation holds on real data as it does on fixtures.
 
 ## Risks
 
