@@ -94,7 +94,7 @@ Rules that are not negotiable, because each one is a way this module can be quie
    well-conditioned columns*, degrading as `(mean/sd) * 2^-52` -- a column near `1e8` with a
    spread of `1e-3` agrees only to `1.9e-06`, and that is float64's limit, not an implementation
    defect (a whole-matrix two-pass computation is no better). Say in a docstring which of the two
-   it is, what the real bound is, and why. *(Amended after measurement, 2026-12-24.)*
+   it is, what the real bound is, and why. *(Amended after measurement, 2026-12-23.)*
 6. **The default chunk size is deterministic** and depends only on `shape` and `dtype` — never on
    free memory, wall clock or environment. Target roughly 64 MiB per dense-equivalent chunk, floor
    of 1 row, and document the formula.

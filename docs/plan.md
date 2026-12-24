@@ -208,7 +208,8 @@ innocent cause. A user who knows their matrix is whole can pin it to `fail` via 
 |---|---|---|
 | 1 | `results.py`, `contract.py`, `report.py`, `cli.py`, severity resolution, **one real check** | `scguard check` runs end to end on a synthetic file, both output modes, all four statuses reachable, exit codes right |
 | 2a-matrix | `matrix.py`, the chunked read interface | every operation agrees across dense/sparse x memory/backed; row sums exact in float64; implicit zeros counted |
-| 2a-integrity | `checks/integrity.py`: shape, dtypes, NaN/Inf, orientation | every integrity check passes and fails on targeted fixtures, in memory and backed |
+| 2a-integrity | `checks/integrity.py`: shape, NaN/Inf, declared obs/var columns | every check passes and fails on targeted fixtures, in memory and backed; a column's verdict never depends on its stored dtype |
+| 2a-orientation | `integrity.orientation_plausible` and its `check_orientation` key | a genes x cells file is caught; an indeterminate one warns and never passes |
 | 2b | `checks/representation.py` | raw / log / scaled / double-logged / HVG-subset fixtures each land on the documented verdict |
 | 3 | `checks/split.py` | categorical and boolean split forms, partition, donor overlap, single-group strata |
 | 4 | `checks/diff.py` + the `diff` CLI | retention, protected layers, density; `--contract` honoured |
@@ -221,6 +222,14 @@ envelope are designed against a real payload instead of a placeholder.
 from here to stage 4 reads through, so it gets its own merged full suite before any check is built
 on it -- the standing rule that a change to something many tests share is merged and green before
 the next step starts. The adapter ships with no checks; the integrity checks follow on top of it.
+
+**And 2a's checks are split again** (decided when 2a-matrix landed, 2026-12-23). The orientation
+check is the one this project's own convention findings single out as most valuable, it is the only
+one needing a contract key that does not exist yet, and its hard part is deciding what counts as
+evidence rather than writing the code. Bundled with four mechanical checks it would have got
+whatever attention was left over, so it gets its own brief. The mechanical four need no change to
+`contract.py` at all: `allow_nan`, `allow_inf`, `obs_columns` and `var_columns` were all written
+into the schema in stage 1 and have been waiting for a reader.
 
 The JSON envelope is versioned from the start:
 
@@ -360,7 +369,7 @@ Two new check ids, both stage 2a or 3:
 - `integrity.orientation_plausible`
 - `split.column_dtype_usable`
 
-### A measurement taken in the wrong environment is the same bug (stage 2a, 2026-12-24)
+### A measurement taken in the wrong environment is the same bug (stage 2a, 2026-12-23)
 
 Stage 2a's builder reported a blocker: CI's Python 3.11 leg could not read a backed sparse matrix
 at all, so the project had to drop 3.11 or pin scipy. It had measured it in a clean venv, and the
