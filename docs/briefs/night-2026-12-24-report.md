@@ -335,3 +335,34 @@ figure is an upper bound rather than a property of the discriminator.
 
 Recorded at the constant itself in `checks/representation.py`, where whoever changes it will be
 standing. No behaviour changed; `tests/test_representation.py` 194 passed.
+
+---
+
+## Round 5 -- lane B's recorder risk, closed as by design (verified, no change)
+
+Lane B left a risk open: the test recorder skips every run made inside a worktree, so no builder's
+test runs reach the dashboard's test health. That is true, and it is deliberate rather than broken.
+
+`tools/test_record_pytest.py` documents the rule in its module docstring -- with `MC_TEST_RECORD`
+unset it records in the main checkout and not in a linked worktree -- and `_should_record` is three
+lines implementing exactly that. The default is right: a builder's worktree holds unmerged,
+mid-build code whose suite is red for stretches by design, and feeding that to a dashboard panel
+labelled "test health" would make the panel report the state of abandoned branches instead of the
+project.
+
+That makes the `MC_TEST_RECORD=1` escape hatch load-bearing, so I checked it on a real worktree
+rather than reading it, and it is correct in the way that matters most: `base` is
+`facts.main_checkout or rootpath`, so a forced run writes to the **main checkout's**
+`.mc/test-runs.jsonl` and not to a dead copy inside the worktree that nothing would ever read.
+
+Measured in `.worktrees/stage1`, nine tests, main record at 66 lines beforehand:
+
+| run | result |
+|---|---|
+| default, no switch | `[test-record] not recording this run: linked git worktree`, nothing written |
+| `MC_TEST_RECORD=1` | two lines appended to the **main** record (66 to 68); no `.mc/` created in the worktree |
+
+The forced run's end line carries `commit: fc740c12...`, the worktree's own HEAD rather than
+`main`'s, so the dashboard can tell where a run came from instead of attributing it to the branch
+it is showing. Nothing to fix. The two probe lines are real passing runs and stay: the record is
+append-only, and being a targeted run rather than a full suite they do not touch suite health.
