@@ -64,7 +64,12 @@ loader is the right place for it, for exactly the reason the paragraph above giv
 A column's `kind:` under `integrity.obs_columns` is deliberately left alone. That one is a true
 leaf: the check still examines the column and fails loudly with `unknown_kind` (exit 1), so it
 cannot be mistaken for a pass, and promoting it to exit 2 would change what the exit codes mean
-rather than close a silent failure. Worth putting to the user at stage 5, not worth deciding here.
+rather than close a silent failure. **Decided at stage 5 (2026-12-24): left as it is.** Both
+halves were measured before deciding -- a misspelled column kind gives
+`FAIL integrity.obs_columns_declared ... unknown kind 'catagorical' (known: boolean, categorical,
+float, integer, numeric, text)` at exit 1, and a misspelled representation kind gives
+`error: unknown kind 'raw_count' at representation.X (did you mean 'raw_counts'?)` at exit 2.
+The distinction holds: the first cannot be read as a pass, the second would have disabled a check.
 
 This also settles, in the other direction, the stage-2b suggestion to move `KINDS` into
 `contract.py`: the loader imports the tuple from `checks.representation` instead, next to the
@@ -287,8 +292,11 @@ the ratio is 0.01, which trips neither cut, so the clause returns no verdict and
 the coherent-floor branch. The row-sum CV test catches those cases independently, so nothing reads
 green -- the cost is a softer verdict and a message naming the wrong cause. The 1300x separation
 above is therefore measured at one matrix size, not a size-free property. Still accepted, still
-unchanged: re-tuning the guard means redoing the sweep on small files, which is stage 5's call with
-the user. Derivation and measurements sit at `_NEGATIVES_TO_JUDGE` in `checks/representation.py`.
+unchanged. **Decided at stage 5 (2026-12-24): not re-tuned.** No run has produced a wrong
+verdict from it -- the failure mode is a softer verdict with a misattributed cause, caught
+independently by the row-sum CV test -- so there is nothing to tune towards, and moving a
+constant without a sweep would trade a known-soft message for an unmeasured one. Re-tuning stays
+available and now has its cost written down: redo the sweep across matrix sizes, not one size. Derivation and measurements sit at `_NEGATIVES_TO_JUDGE` in `checks/representation.py`.
 
 ## Stages
 
@@ -712,11 +720,41 @@ and unpacked outside the checkout, then imported with the source tree off `sys.p
 needs the runtime dependencies resolved, and running the CLI end to end from that install. The
 import above used the development venv's already-installed `anndata`, `numpy` and `scipy`.
 
-**One thing it confirmed that is still open:** `import scguard` exposes only the submodule names
+**Confirmed, and now decided:** `import scguard` exposes only the submodule names
 (`checks`, `cli`, `contract`, `matrix`, `report`, `results`, `values`). There is no curated public
 API, so `scguard.check(...)` does not exist and every programmatic user would reach through
-`scguard.cli` or the check modules directly. That was already stage 5's call to make; it is now
-measured rather than assumed.
+`scguard.cli` or the check modules directly. **Decided at stage 5 (2026-12-24): v1 ships no
+public Python API**, and `__init__.py` now says so instead of calling it open. An importable API
+would pin the check signatures and the result-record shape while both are still moving, and the
+`--json` envelope already carries everything the checks know. Adding one later breaks nobody;
+withdrawing one would. The same reasoning covers `matrix.py`'s value helpers: an `__all__` marks
+what a module's siblings may use, not what a user may import.
+
+## Stage 5 decisions (2026-12-24)
+
+Six questions were held back for the user rather than decided by the planner. All six were put
+with a recommendation and all six came back "take your picks". Each is recorded where it belongs
+above; collected here so none is reopened by accident.
+
+1. **A pair whose orientation cannot be read keeps exit 0.** Three checks warn, nothing fails.
+   Kept, because no evidence is not evidence of fault: a realistic pair -- 10x barcodes, HGNC
+   symbols, Ensembl ids -- reads correctly and passes with no warns, so promoting this to a
+   failure would punish correct-but-unlabelled files rather than catch a bug. `--strict` is the
+   lever for anyone who wants it the other way, and the README now says so where `--strict` is
+   introduced instead of leaving a CI author to discover it.
+2. **v1 ships no public Python API.** Reasoning above, at the wheel-install note.
+3. **`--json` emits no envelope on exit 2.** Kept, and already documented. Measured: stdout is
+   empty (0 bytes) and the message goes to stderr, so a consumer piping into a parser gets nothing
+   to parse rather than an envelope with zero checks in it, which would read as "nothing failed".
+4. **`matrix.py`'s value helpers stay private.** Same reasoning as 2.
+5. **A misspelled column `kind:` stays a check-time failure.** Reasoning above, at the vocabulary
+   note.
+6. **The scale guard's constants are not re-tuned.** Reasoning above, at the calibration note.
+
+What is common to all six is that the recommendation was in each case to keep what ships. That is
+worth naming rather than hiding: the questions were asked because the planner should not decide
+what a user's CI contract means, not because the behaviour looked wrong. The measurements are the
+part that was missing, and they are now in the record.
 
 ## Threshold calibration status
 
