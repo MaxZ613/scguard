@@ -52,6 +52,10 @@ tools/              repo tooling that is not part of the package
   on the first backed file.
 - **float32 counts are exact.** Integrality holds even above 2^24; it is not a precision hazard.
   Row *sums* are — accumulate them in float64.
+- **There is no `_X` attribute to booby-trap.** A test that proves a check never touches the
+  matrix by assigning junk to `adata._X` passes without arming anything: `hasattr(adata, "_X")` is
+  `False`, and `adata._X = "boobytrap"` leaves `adata.X` returning the real array. Use a stand-in
+  object whose `X` property raises.
 - **Fixture hazard: always pass `index=` when building an `obs` column.** A bare
   `pd.Series([...])` dropped into a `DataFrame` with string row labels aligns against its own
   `RangeIndex`, fills the column with `NaN`, and then fails on write with a misleading error about

@@ -6,8 +6,8 @@ anything else is not a state the reader knows. Format: `<the dashboard's convent
 
 ```progress
 stage: 5
-step_id: stage5-front-door
-step: README examples, sample contract, wheel install, and diff's own orientation precondition
+step_id: stage5-orientation-entitlement
+step: the axis-dependent diff checks consult the orientation reading
 state: building
 updated: 2026-12-24
 ```

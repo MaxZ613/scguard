@@ -436,12 +436,25 @@ transposed pair* -- both files genes-by-cells, which anndata writes without comp
 check measures the wrong axis against the wrong bound: a 0.333 cell retention is compared to a gene
 floor and passes, and four confident greens come back. The only thing standing between a user and
 that is running `scguard check` on each file first, where `integrity.orientation_plausible` lives,
-and nothing enforces it. Deliberately not fixed in stage 4: the honest options are a new check id
-(an append-only compatibility surface, not something to add in a night's fix round) or silently
-changing what the existing four checks mean. Stage 5 decides it. Until then the module docstring
-must not imply the precondition is established, and the narrow case where the declared aggregation
-key is absent from `obs` but present in `var` says so rather than recommending the key the user
-already set.
+and nothing enforces it. Deliberately not fixed in stage 4: the honest options looked like a new check
+id (an append-only compatibility surface, not something to add in a night's fix round) or silently
+changing what the existing four checks mean.
+
+**Decided and built in stage 5 (2026-12-24): a new id, `diff.orientation_plausible`**, which runs
+first because it reads only labels, and which shares one `read_orientation` with
+`integrity.orientation_plausible` so the two commands cannot drift into two answers to one
+question. Measured before and after on the same transposed pair: exit 0 with `cell retention
+1.0000` before, exit 1 naming both files and the fix after.
+
+**The dichotomy above was false, and the plan already contained the answer.** Reporting the fault
+does not stop the other checks printing confident numbers beside it -- a CI job filtering on
+`diff.cell_retention` still reads a transposed pair as green. The rule two sections up, written
+for the duplicate-id case, settles it: *a check that cannot measure what it claims does not pass*,
+as a `warn` on the existing check with no new id. So an unentitled `pass` becomes a `warn` that
+keeps its id and its number. **Only three ids are affected** -- `cell_retention`, `gene_retention`
+and `counts_conserved`. `density` and `protected_layers` were measured transpose-invariant
+(`0.3315 -> 0.3315` either way), so their greens on a transposed pair are true and warning them
+would be its own false claim.
 
 **The registry had to split in two.** `CHECK_IDS` was both the severity surface and the set
 `run_checks` demands have run, which made the diff ids unregisterable: adding them so a user could
