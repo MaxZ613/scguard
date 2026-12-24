@@ -395,6 +395,18 @@ another convention, and returned a confident wrong verdict rather than an error.
 the entire premise of scguard, which is why it is written up here at length rather than fixed
 quietly.
 
+**Shipped and verified against the probe that caught it** (2026-12-24). `_region_blocks` now yields
+`(rows, piece)` and takes `row_groups=`, splitting each row chunk in memory into one piece per
+group, and `_group_column_sums` scatters those into a `(n_groups, n_genes)` float64 accumulator. The
+matrix is still walked **once** whatever the number of groups, so a thousand-sample cohort reads a
+backed file once rather than a thousand times; float64 because a group straddling a chunk boundary
+contributes from each chunk, and nothing requires a group's rows to be contiguous or sorted. The
+pooled reading is kept as a reported number and earns its keep: a pooled total that agrees while the
+groups disagree is now the diagnosis that *names* mis-assignment, and that case has a ratio of
+exactly 1.0, where "post holds 1.000000 of pre's total" is true and says nothing. On the fixture
+above the honest file exits 0 and the rotated one exits 1, naming the groups, the genes and the
+cause -- where before the two reports were byte-identical.
+
 **Three limits, written down because a check that is silent about its blind spot is the thing this
 tool exists to catch.**
 
@@ -403,6 +415,9 @@ tool exists to catch.**
    columns all passed three row-wise reductions. Per-column sums close all four. What survives both
    is a rearrangement that leaves every row sum *and* every column sum intact -- a transposition of
    a 2x2 block, say. It is pinned as a test that asserts the blind spot rather than hiding it.
+   **Narrower since the per-group fix** (2026-12-24): the column sums are now per group, so a
+   balanced rearrangement has to balance *inside a single group's rows* to stay invisible, not
+   merely across the cohort. Moving mass between two donors no longer survives it.
 2. *Conservation is only as good as `protected_layers`.* It compares the layers the contract
    declares, not `X`. A pseudobulk that writes its sums to `X` and declares no protected layer is
    conserved by nothing, and the check reports `skipped`, not `pass` -- correctly, but a user who

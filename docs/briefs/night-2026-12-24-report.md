@@ -124,18 +124,24 @@ correct run.
 
 ## Still open
 
-- **Needs your yes:** removing the five stale worktree folders (`stage1`, `stage2a`,
-  `stage2a-integrity`, `stage2a-orientation`, and the two just merged) — it deletes files. And any
-  new dependency, should one come up.
-- **The test recorder skips runs inside a worktree** ("not recording this run: linked git worktree"),
-  so no builder's test runs reach the dashboard's health view — only the planner's. Lane B reported
-  it; it is a gap in reporting, not in testing.
-- **`KINDS` lives in `checks/representation.py` but the contract schema needs it**, so the schema
-  imports from `checks`. Moving it into `contract.py` is planner work, with the existing
-  `unknown_kind` error kept as a backstop.
-- **The guard for too-few negatives is an absolute count (100), not a share.** On small files the
-  statistic degrades toward a warn, which is the safe direction, but a share-based guard needs its own
-  measurement.
+- **Needs your yes:** removing the eight stale worktree folders under `.worktrees/` (`stage1`,
+  `stage2a`, `stage2a-integrity`, `stage2a-orientation`, `stage2b`, `stage3`, `stage4`,
+  `stage4-cons`) — every stage of the project is merged, so all eight are spent, and removing them
+  deletes files. They cost disk and nothing else, so there is no hurry. And any new dependency,
+  should one come up.
+- ~~**The test recorder skips runs inside a worktree**~~ — **closed in round 5, by design.** The skip
+  is deliberate (a worktree's suite is red mid-build), and the `MC_TEST_RECORD=1` hatch was verified
+  to work on a real worktree, writing to the *main* checkout's record under the worktree's own commit.
+- ~~**`KINDS` lives in `checks/representation.py` but the contract schema needs it**~~ — **closed in
+  round 3, in the other direction.** `contract.py` imports `REPRESENTATION_KINDS` from `checks`,
+  keeping the dependency one-way, and now rejects an unknown kind at the loader.
+- ~~**The guard for too-few negatives is an absolute count (100), not a share**~~ — **closed in round
+  4 as documented-and-kept.** Two arithmetic facts added to the plan and the code (the fail is
+  *unreachable*, not merely unlikely, below 1000 negatives; at exactly 100 the clause returns no
+  verdict at all). The constant is deliberately unchanged: re-tuning it means redoing the calibration
+  sweep on small files, which is stage 5's call with you.
+- ~~**The pooled conservation bug**~~ — **closed in round 6**, merged and verified against the probe
+  that caught it.
 - Stage 5 decides the package's public API, whether `--json` should emit an envelope on exit 2, and
   the clean-venv install-and-run check.
 
@@ -366,3 +372,62 @@ The forced run's end line carries `commit: fc740c12...`, the worktree's own HEAD
 `main`'s, so the dashboard can tell where a run came from instead of attributing it to the branch
 it is showing. Nothing to fix. The two probe lines are real passing runs and stay: the record is
 append-only, and being a targeted run rather than a full suite they do not touch suite health.
+
+## Round 6 -- the conservation check now compares per group (`534b22d`, merged `f32aa62`)
+
+The headline fix of the night, and the first of the fresh reviewer's three findings to be closed in
+code rather than in prose. A builder held it for about 100 minutes of its own work; the planner
+reviewed the diff, re-ran the probe that caught the bug, and merged.
+
+**What was wrong.** `diff.counts_conserved` gathered every cell of every matched group into one
+region and compared one pooled per-gene total. The group labels chose *which cells were included*;
+they never paired a pre cell with its post row. So a PASS asserted that the pooled total per gene
+survived -- not that any group's total was right. A pseudobulk that summed the right cells under the
+wrong labels conserves every pooled total exactly, and the check passed it.
+
+**What it is now.** `_region_blocks` yields `(rows, piece)` and takes `row_groups=`, splitting each
+row chunk in memory into one piece per group; `_group_column_sums` scatters those into a
+`(n_groups, n_genes)` float64 accumulator. The matrix is still walked **once** whatever the number
+of groups -- a thousand-sample cohort reads a backed file once, not a thousand times. float64
+because a group straddling a chunk boundary contributes from each chunk; nothing requires a group's
+rows to be contiguous or sorted. The pooled reading is kept as a reported number and now earns its
+keep: pooled-agrees-while-groups-disagree is the diagnosis that *names* mis-assignment.
+
+**Verified against the probe that caught it, not only against the builder's own tests.** 90 cells,
+40 genes, 6 donors of deliberately uneven size (25, 13, 13, 13, 13, 13, so a permutation moves real
+mass), post rows rolled by one:
+
+| File | Before | After |
+| --- | --- | --- |
+| honest pseudobulk | exit 0 | exit 0 |
+| same totals, labels rotated by one | exit 0, report **byte-identical** to the honest one | exit 1 |
+
+The failing verdict now names the groups, that all 40 genes are affected, the largest relative
+difference (7.84e-01), and the cause: "every gene's total over all 6 group(s) together is unchanged
+while 6 group(s) hold the wrong total, so the counts reached post under the wrong group label".
+
+**Reviewed, not taken on trust.** The accumulator takes each piece's group from `rows[0]` alone, so
+everything rests on `_region_blocks` never yielding a piece that mixes groups. Read and confirmed:
+pieces are built as `local[groups == group]` over `np.unique(groups)` after dropping group `-1`, so
+each piece is exactly one group's rows, and the whole-chunk shortcut (`rows = None`) only fires when
+the piece really covers the chunk.
+
+**Four smaller fixes rode along:** the mean-for-sum diagnosis was keyed to the *average* group size
+and went quiet on an uneven cohort, so it is now per group with one-cell groups excluded from both
+sides; a duplicated id in post warns rather than passing, on both retention and conservation;
+reason codes no longer leak into prose; the aggregation key is named on the axis it is read from.
+
+**One planner decision, recorded.** The duplicate WARN now fires on `diff.gene_retention` too, so
+CellRanger output that never had `var_names_make_unique()` called on it warns instead of passing.
+Kept on both axes. A duplicated gene symbol genuinely aliases a column in the comparison -- it is
+read for both copies -- so a PASS there would be the assumed-convention bug this tool exists to
+catch. It is a WARN at exit 0 with a pinnable id, so the cost to such a user is one honest line
+rather than a broken build.
+
+**Two plan statements corrected** rather than left to rot: the "rearrangement balanced on both axes
+is invisible" limit is now narrower (a balanced rearrangement must balance *inside one group's rows*,
+not merely across the cohort), and the pooled description now records what shipped.
+
+Tests: 104 in `tests/test_diff.py` (83 pre-existing, unchanged); **977 in the full suite, 0 failed**,
+on the merged commit; ruff clean. One pre-existing warning in `tests/test_cli.py:256` is anndata's
+own, from a fixture that writes duplicate obs names on purpose -- not from this change.

@@ -7,8 +7,8 @@ anything else is not a state the reader knows. Format: `<the dashboard's convent
 ```progress
 stage: 4
 step_id: stage4-diff
-step: the diff command -- retention, protected layers, density, column-sum conservation
-state: reviewing
+step: the diff command -- retention, protected layers, density, per-group counts conservation
+state: done
 updated: 2026-12-24
 ```
 
