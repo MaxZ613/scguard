@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from scguard.checks import integrity
+from scguard.checks import integrity, representation, split
 from scguard.results import CheckResult
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -25,6 +25,12 @@ CHECK_IDS: tuple[str, ...] = (
     "integrity.obs_columns_declared",
     "integrity.var_columns_declared",
     "integrity.orientation_plausible",
+    "representation.raw_counts",
+    "representation.log_normalized",
+    "representation.scaled",
+    "split.partition",
+    "split.no_overlap",
+    "split.stratum_coverage",
 )
 
 #: The checks `scguard check` runs. Order here is irrelevant: output is sorted by id.
@@ -36,6 +42,12 @@ DEFAULT_CHECKS: tuple[Callable[[Any, Contract], CheckResult], ...] = (
     integrity.check_obs_columns_declared,
     integrity.check_var_columns_declared,
     integrity.check_orientation_plausible,
+    representation.check_raw_counts,
+    representation.check_log_normalized,
+    representation.check_scaled,
+    split.check_split_partition,
+    split.check_split_no_overlap,
+    split.check_split_stratum_coverage,
 )
 
 
@@ -71,4 +83,12 @@ def run_checks(
     return results
 
 
-__all__ = ["CHECK_IDS", "DEFAULT_CHECKS", "CheckRegistryError", "integrity", "run_checks"]
+__all__ = [
+    "CHECK_IDS",
+    "DEFAULT_CHECKS",
+    "CheckRegistryError",
+    "integrity",
+    "representation",
+    "run_checks",
+    "split",
+]
