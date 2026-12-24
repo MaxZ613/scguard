@@ -88,7 +88,7 @@ scguard diff cohort.h5ad -> post.h5ad
   SKIP  diff.counts_conserved       `diff.obs_aggregated_by` is not declared in the contract
   PASS  diff.density                density 0.2782 -> 0.2782 (+0.0000) over the 250 x 180 intersection of retained ids, within `diff.max_density_drop` 0.2000
   PASS  diff.gene_retention         gene retention 0.9000 (180 of 200 pre.var_names) is at or above `diff.min_gene_retention` 0.1000
-  PASS  diff.orientation_plausible  both files read as stored cells x genes, so every axis the other checks measure is the axis they name: pre reads as stored cells x genes (obs: 300 of 300 `cell_`/`barcode_`-prefixed; var: 200 of 200 `gene_`/`feature_`-prefixed; shape 300 x 200, not used as evidence); post reads as stored cells x genes (obs: 250 of 250 `cell_`/`barcode_`-prefixed; var: 180 of 180 `gene_`/`feature_`-prefixed; shape 250 x 180, not used as evidence)
+  PASS  diff.orientation_plausible  both files read as stored cells x genes, so every axis the other checks measure is the axis they name; `--json` carries the per-axis evidence
   PASS  diff.protected_layers       1 protected layer(s) unchanged in value: counts
 
   0 failed, 0 warned, 5 passed, 1 skipped
@@ -121,7 +121,7 @@ scguard diff cohort.h5ad -> bulk_bad.h5ad
   FAIL  diff.counts_conserved       1 of 1 protected layer(s) did not conserve counts across the declared aggregation (300 of 300 pre cell(s) summed into 10 group(s) by 'donor_id' over 200 shared gene(s)): 'counts' did not conserve its group totals; in 'counts' 10 of 10 group(s) ('donor_A', 'donor_B', 'donor_C', 'donor_D', 'donor_E' (+5 more)) hold a total that pre's cells do not sum to, over 200 of 200 gene(s), largest relative difference 9.090909e-01 -- every gene's total over all 10 group(s) together is unchanged while 10 group(s) hold the wrong total, so the counts reached post under the wrong group label -- which is what a pseudobulk whose rows were summed in one order and labelled in another looks like
   WARN  diff.density                density 0.2739 -> 1.0000 (+0.7261) over each file's own shape (aggregation declared): a rise of 0.7261 is past `diff.max_density_drop` 0.2000, which is a one-sided bound -- expected of an aggregating sum, suspicious of anything else
   PASS  diff.gene_retention         gene retention 1.0000 (200 of 200 pre.var_names) is at or above `diff.min_gene_retention` 0.1000
-  PASS  diff.orientation_plausible  both files read as stored cells x genes, so every axis the other checks measure is the axis they name: pre reads as stored cells x genes (obs: 300 of 300 `cell_`/`barcode_`-prefixed; var: 200 of 200 `gene_`/`feature_`-prefixed; shape 300 x 200, not used as evidence); post reads as stored cells x genes, on var alone (obs: 10 of 10 unrecognised; var: 200 of 200 `gene_`/`feature_`-prefixed; shape 10 x 200, not used as evidence)
+  PASS  diff.orientation_plausible  both files read as stored cells x genes, so every axis the other checks measure is the axis they name; `--json` carries the per-axis evidence
   SKIP  diff.protected_layers       no cell is shared between the two files, as the declared aggregation implies, so layer 'counts' holds no pair of values to compare
 
   1 failed, 1 warned, 3 passed, 1 skipped

@@ -8,7 +8,7 @@ anything else is not a state the reader knows. Format: `<the dashboard's convent
 stage: 5
 step_id: stage5-orientation-entitlement
 step: the axis-dependent diff checks consult the orientation reading
-state: building
+state: reviewing
 updated: 2026-12-24
 ```
 
