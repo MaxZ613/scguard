@@ -495,6 +495,28 @@ replaced those tallies with a helper that reads `len(CHECK_IDS)`. The two met at
 30 tests passed with nothing edited to make them pass. Registering a check is now a one-line change
 to the registry, and the tests only speak up when a *verdict* moves.
 
+### What the early packaging check settled (2026-12-24)
+
+Run while the stage 2b and 3 lanes were building, because a src-layout packaging bug found at
+stage 5 costs a rebuild of whatever assumed it worked. A wheel was built with `pip wheel . --no-deps`
+and unpacked outside the checkout, then imported with the source tree off `sys.path`:
+
+* The wheel ships every module, `values.py` and `py.typed` included, with no `MANIFEST.in` -- the
+  `src` layout and the setuptools config are doing their job.
+* The shipped package imports and registers all 7 check ids from a directory that is not the
+  checkout, so nothing depends on being run from the source tree.
+* The console script resolves: `scguard = scguard.cli:main`.
+
+**What this did not test, and stage 5 still must:** installing into a genuinely clean venv, which
+needs the runtime dependencies resolved, and running the CLI end to end from that install. The
+import above used the development venv's already-installed `anndata`, `numpy` and `scipy`.
+
+**One thing it confirmed that is still open:** `import scguard` exposes only the submodule names
+(`checks`, `cli`, `contract`, `matrix`, `report`, `results`, `values`). There is no curated public
+API, so `scguard.check(...)` does not exist and every programmatic user would reach through
+`scguard.cli` or the check modules directly. That was already stage 5's call to make; it is now
+measured rather than assumed.
+
 ## Threshold calibration status
 
 Every numeric default above is **uncalibrated** and documented as such in the README. That is
