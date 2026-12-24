@@ -208,7 +208,7 @@ innocent cause. A user who knows their matrix is whole can pin it to `fail` via 
 |---|---|---|
 | 1 | `results.py`, `contract.py`, `report.py`, `cli.py`, severity resolution, **one real check** | `scguard check` runs end to end on a synthetic file, both output modes, all four statuses reachable, exit codes right |
 | 2a-matrix | `matrix.py`, the chunked read interface | every operation agrees across dense/sparse x memory/backed; row sums exact in float64; implicit zeros counted |
-| 2a-integrity | `checks/integrity.py`: shape, NaN/Inf, declared obs/var columns | every check passes and fails on targeted fixtures, in memory and backed; a column's verdict never depends on its stored dtype |
+| 2a-integrity (done) | `checks/integrity.py`: shape, NaN/Inf, declared obs/var columns | every check passes and fails on targeted fixtures, in memory and backed; a column's verdict never depends on its stored dtype |
 | 2a-orientation | `integrity.orientation_plausible` and its `check_orientation` key | a genes x cells file is caught; an indeterminate one warns and never passes |
 | 2b | `checks/representation.py` | raw / log / scaled / double-logged / HVG-subset fixtures each land on the documented verdict |
 | 3 | `checks/split.py` | categorical and boolean split forms, partition, donor overlap, single-group strata |
@@ -384,6 +384,42 @@ question, so a correct number answered a question nobody had asked. That is this
 class turned on its own tooling, and it is why `scguard` reports the convention it assumed
 alongside every verdict. The standing rule it earns: **a claim about CI is checked against what CI
 resolved**, read from the run log, before anything is pinned or dropped on the strength of it.
+
+### What 2a-integrity settled (2026-12-23)
+
+Four checks landed on keys stage 1 had already written into the schema, and the step raised five
+questions that are worth keeping as answers rather than re-deciding later.
+
+**`no_nonfinite` judges the declared layers only, and says so.** A layer present in the file but
+absent from the contract is named in the record as not examined, and the verdict is still a pass.
+Warning on every undeclared layer would make every ordinary file yellow, which teaches people to
+ignore the colour. The green is honest because it is explicitly a statement about a named list:
+`matrices_examined`, `layers_unexamined`, `layers_missing` and `matrices_unreadable` all travel in
+the detail, and with nothing readable the check warns instead of passing. The worry this leaves --
+that `layers["counts"]` could be overwritten in place and never looked at -- is not this check's
+to carry: overwriting counts with log values produces no NaN, so it is caught by the scale checks
+in 2b and by `diff` in stage 4, not here.
+
+**A non-finite class the contract is silent about is a warn, never "allowed".** The first build
+passed a file holding `+Inf` when only `allow_nan` was declared, and said the infinity was
+"allowed by `allow_nan`". The reviewer caught it. Nobody authorised that infinity; the check now
+warns and names the key that is missing. A check that mis-describes the contract it applied is
+this project's own bug class.
+
+**`kind: categorical` rejects a fractional number, and that is correct.** `1.5` is not a usable
+discrete label: float equality is itself one of the ways group labels silently split, so a factor
+built on fractional values is the bug, not the verdict. Someone who disagrees pins
+`severity: {integrity.obs_columns_declared: warn}` -- which is what the severity surface is for.
+
+**A typo in `kind:` is a contract error, not a data finding.** `intiger` fails as data today, which
+reads as "your file is broken" when the contract is what is broken. It belongs in `contract.py` at
+exit 2. Moving it means moving the `KINDS` tuple there too, since the schema must not import from
+`checks` -- that is 2b's, with the `unknown_kind` fail kept as a backstop.
+
+**Registering checks breaks every test that hard-codes a tally.** Four new ids changed 13 counts in
+`tests/test_cli.py`. The arithmetic was right and the edits were necessary, but each remaining
+stage will hit the same wall, and a hand-updated tally is a silent trap: a future builder can make
+a failing count pass without noticing it changed for the wrong reason. 2b fixes the mechanism.
 
 ## Threshold calibration status
 

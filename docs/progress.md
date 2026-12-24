@@ -7,7 +7,7 @@ review, finishes or is blocked. Format: `<the dashboard's conventions doc>`, sec
 stage: 2a
 step_id: stage2a-integrity
 step: the four integrity checks that read the matrix and the declared obs/var columns
-state: in_progress
+state: done
 updated: 2026-12-23
 ```
 
@@ -22,7 +22,7 @@ See [plan.md](plan.md) for the full v1 plan.
 | 0c | Methodology audit: plan revised, CI + ruff + licence + README added, recorder fixed | done |
 | 1 | Core: result model, strict contract loader, severity, report, `check` CLI, one real check | done |
 | 2a-matrix | `matrix.py` chunked adapter | done |
-| 2a-integrity | `checks/integrity.py`: shape, NaN/Inf, declared columns | in progress |
+| 2a-integrity | `checks/integrity.py`: shape, NaN/Inf, declared columns | done |
 | 2a-orientation | the genes x cells check | planned |
 | 2b | `checks/representation.py` | planned |
 | 3 | `checks/split.py` | planned |
