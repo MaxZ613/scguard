@@ -549,3 +549,51 @@ pass has nothing to act on, so that evidence belongs in `details`, which `--json
 **Numbers.** Full suite on the merged result **999 passed, 0 failed, exit 0**; the pinned-library
 leg (3.11's resolved set) **999 passed, exit 0**; `ruff check` and `ruff format --check` clean on
 53 files; CI green on `c3b6d7c`.
+
+## Round 9 — the three axis-named verdicts stand down, and the README says so
+
+Lane C merged (`3235d22`), plus a documentation commit of mine (`675bf84`). Pushed.
+
+**What shipped.** `diff.cell_retention`, `diff.gene_retention` and `diff.counts_conserved` no longer
+return `pass` when `diff.orientation_plausible` has not come back `pass`. They keep their id and
+their measured number and warn instead, adding `details["reason"] ==
+"orientation_unestablished"`. `diff.density` and `diff.protected_layers` still pass, because they
+are measured invariant — the README's own example pair reports `0.2782 -> 0.2782` upright and
+transposed, which is now the evidence in the docs rather than a claim about them.
+
+**What I checked myself rather than taking from the report.** `integrity.py` and
+`tests/test_integrity.py` are byte-identical — `git diff --stat` over both is empty, which is a
+stronger form of "integrity's verdicts cannot have moved" than any test. The warn sits at exactly
+one point per check, immediately before the `pass`, so the `fail` and `skipped` paths are
+untouched. `details["reason"]` is added, never clobbered: the base details dict has no such key.
+My own A/B reproduced the ruling exactly — upright unchanged, transposed giving two warns that
+keep their numbers, two true passes, one fail.
+
+**The escalated claim is true, and it is the one thing left for the user.** A pair whose labels say
+nothing either way ends `0 failed, 3 warned, exit 0`, with every axis-named number in it resting on
+nothing. I reproduced it only after noticing my first probe was inconclusive — that pair dropped
+100 of 300 rows, so retention failed on its own merits and the exit code said nothing about
+orientation. Rebuilt at 200 of 300, the claim holds, and `--strict` turns it into exit 1.
+
+**Why I think the default should stay.** A realistic pair — 10x barcodes like
+`TGGCCAAAATGTGGTG-1`, HGNC symbols like `ACTB`, Ensembl ids — reads correctly and passes with no
+warns at all. So the warn path fires on genuinely uninformative labels, not on ordinary data, and
+promoting it to a failure would punish correct-but-unlabelled files rather than catch a bug. That
+was my main worry about first real use and it is settled by measurement, not by argument. It is
+still the user's call, and it is in the morning batch.
+
+**Documentation.** The warns were invisible in the README: every example block there is an upright
+pass, so nothing was false, but a reader meeting `orientation_unestablished` had nowhere to look it
+up. Added a subsection pasted from a real transposed run of the README's own pair, and a pointer
+from the exit-codes table to the exit-0 case. Before trusting the two example lines I had edited by
+hand last round, I regenerated the fixtures and re-ran both blocks: the lines match byte for byte
+and the tallies are unchanged, so the hand-edit was equivalent — but I would rather have measured
+that than reasoned it.
+
+**Numbers.** Full suite on the merged result: **1013 passed, 0 failed**. The pinned-library leg
+(pandas 2.3.3, scipy 1.17.1, anndata 0.12.19 — CI's 3.11 set): **1013 passed, 0 failed**. Ruff clean.
+Lane C reported 1011 from `--collect-only` in its worktree, where the recorder stands down; the
+recorder's count on the merged result is the real one.
+
+**Stage 5's building work is done.** What the plan still has open under stage 5 is decisions it
+explicitly marked as the user's, now batched.
