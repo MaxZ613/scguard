@@ -1,7 +1,11 @@
 """`scguard` command line.
 
-Stage 1 ships the `check` subcommand; `diff` lands in stage 4 and reuses the shared options
-defined here. The CLI is the only place that prints or decides a process exit code.
+Two subcommands over the same options: `check` judges one file against a contract, `diff` judges
+a step between two of them. The CLI is the only place that prints or decides a process exit code.
+
+`diff` takes its two files in the order the caller gave them and never reorders them: `diff post
+pre` is a different question with different answers, and the tool does not quietly ask the easier
+one. Both are opened read-only through `open_adata`, backed where that works.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import anndata
 
 from scguard import __version__
 from scguard.checks import run_checks
+from scguard.checks.diff import run_diff_checks
 from scguard.contract import ContractError, load_contract
 from scguard.report import render_human, render_json
 from scguard.results import EXIT_ERROR, apply_policy, build_envelope, exit_code_for
@@ -99,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="promote every warn to fail, after severity overrides (a pinned warn is promoted too)",
     )
 
-    subcommands = parser.add_subparsers(dest="command", required=True, metavar="check")
+    subcommands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     check = subcommands.add_parser(
         "check",
         parents=[common],
@@ -108,6 +113,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check.add_argument("path", metavar="FILE.H5AD", help="the .h5ad file to check")
     check.set_defaults(handler=_cmd_check)
+
+    diff = subcommands.add_parser(
+        "diff",
+        parents=[common],
+        help="compare two .h5ad files: what a pipeline step did or did not preserve",
+        description=(
+            "Compare two .h5ad files against a contract's `diff:` section: cell and gene "
+            "retention, protected layers and density. The two files are judged in the order "
+            "given and are never reordered."
+        ),
+    )
+    diff.add_argument("pre", metavar="PRE.H5AD", help="the .h5ad from before the step")
+    diff.add_argument("post", metavar="POST.H5AD", help="the .h5ad from after the step")
+    diff.set_defaults(handler=_cmd_diff)
     return parser
 
 
@@ -122,6 +141,27 @@ def _cmd_check(args: argparse.Namespace) -> int:
         output = render_json(build_envelope(args.path, results, exit_code=code))
     else:
         output = render_human(args.path, results, strict=args.strict)
+    _write_out(output)
+    return code
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    """`scguard diff PRE.H5AD POST.H5AD --contract spec.yaml`.
+
+    Both files stay open together: every check is a comparison, so neither can be closed before
+    the other has been read. Neither is ever written to.
+    """
+    contract = load_contract(args.contract)
+    with open_adata(args.pre) as pre, open_adata(args.post) as post:
+        measured = run_diff_checks(pre, post, contract)
+    results = apply_policy(measured, contract.severity, strict=args.strict)
+    code = exit_code_for(results)
+
+    target = f"{args.pre} -> {args.post}"
+    if args.as_json:
+        output = render_json(build_envelope(target, results, exit_code=code))
+    else:
+        output = render_human(target, results, strict=args.strict)
     _write_out(output)
     return code
 
