@@ -4,10 +4,10 @@ Mission Control reads the first `progress` block below. Keep it current: update 
 review, finishes or is blocked. Format: `<the dashboard's conventions doc>`, section 1.
 
 ```progress
-stage: 2a
-step_id: stage2a-orientation
-step: the orientation check -- is the matrix stored cells x genes at all
-state: done
+stage: 2b
+step_id: stage2b-representation
+step: scale and representation checks -- raw_counts, log_normalized, scaled (stage 3 split hygiene runs alongside)
+state: in_progress
 updated: 2026-12-24
 ```
 
