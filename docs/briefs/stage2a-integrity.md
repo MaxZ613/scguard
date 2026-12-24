@@ -159,8 +159,11 @@ Each of these runs clean, once:
    prints `6`, and the first two entries are still the two index ids in their original order
 6. `grep -nE '== *.(object|category|str|bool)' src/scguard/checks/integrity.py` finds no code hit
    (rule 2) — prose is fine
-7. `grep -n 'adata\.X\|\.nnz\|toarray()' src/scguard/checks/integrity.py` finds no code hit
-   (rule 8)
+7. `grep -nE 'adata\.X *[.[]|\.nnz|toarray\(\)' src/scguard/checks/integrity.py` finds no code
+   hit (rule 8). It forbids *reading through* `X` (`adata.X[0:5]`, `adata.X.data`), not handing
+   the object to `view()`, which no check can avoid. *(Corrected after the first build, which
+   the original spelling pushed into `getattr(adata, "X")  # noqa: B009` -- the only form that
+   satisfied both the grep and ruff.)*
 
 ## Report
 

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from scguard.checks import CHECK_IDS
 from scguard.cli import main
 
 OBS = "integrity.obs_index_unique"
@@ -35,7 +36,7 @@ def test_clean_file_exits_zero_and_passes(write_h5ad, write_contract, capsys):
         ["check", str(write_h5ad()), "--contract", str(write_contract(UNIQUE_INDICES))], capsys
     )
     assert code == 0
-    assert "0 failed, 0 warned, 2 passed, 0 skipped" in out
+    assert "0 failed, 0 warned, 3 passed, 3 skipped" in out
 
 
 # --- exit code 1 ---------------------------------------------------------------------------
@@ -47,7 +48,7 @@ def test_duplicate_obs_index_fails_and_names_the_duplicate(write_h5ad, write_con
     assert code == 1
     assert "FAIL" in out
     assert "'cell_0'" in out
-    assert "1 failed, 0 warned, 1 passed, 0 skipped" in out
+    assert "1 failed, 0 warned, 2 passed, 3 skipped" in out
 
 
 def test_duplicate_var_index_fails(write_h5ad, write_contract, capsys):
@@ -105,7 +106,7 @@ def test_severity_warn_turns_a_failure_into_a_warning_and_exit_zero(write_h5ad, 
     code, out, _ = run(["check", str(target), "--contract", str(contract)], capsys)
     assert code == 0
     assert "WARN" in out
-    assert "0 failed, 1 warned, 1 passed, 0 skipped" in out
+    assert "0 failed, 1 warned, 2 passed, 3 skipped" in out
 
 
 def test_strict_promotes_that_pinned_warning_back_to_a_failure(write_h5ad, write_contract, capsys):
@@ -113,7 +114,7 @@ def test_strict_promotes_that_pinned_warning_back_to_a_failure(write_h5ad, write
     contract = write_contract({**UNIQUE_INDICES, "severity": {OBS: "warn"}})
     code, out, _ = run(["check", str(target), "--contract", str(contract), "--strict"], capsys)
     assert code == 1
-    assert "1 failed, 0 warned, 1 passed, 0 skipped" in out
+    assert "1 failed, 0 warned, 2 passed, 3 skipped" in out
 
 
 def test_severity_skip_silences_a_failure(write_h5ad, write_contract, capsys):
@@ -121,14 +122,14 @@ def test_severity_skip_silences_a_failure(write_h5ad, write_contract, capsys):
     contract = write_contract({**UNIQUE_INDICES, "severity": {OBS: "skip"}})
     code, out, _ = run(["check", str(target), "--contract", str(contract)], capsys)
     assert code == 0
-    assert "0 failed, 0 warned, 1 passed, 1 skipped" in out
+    assert "0 failed, 0 warned, 2 passed, 4 skipped" in out
 
 
 def test_severity_fail_does_not_promote_a_passing_check(write_h5ad, write_contract, capsys):
     contract = write_contract({**UNIQUE_INDICES, "severity": {VAR: "fail"}})
     code, out, _ = run(["check", str(write_h5ad()), "--contract", str(contract)], capsys)
     assert code == 0
-    assert "0 failed, 0 warned, 2 passed, 0 skipped" in out
+    assert "0 failed, 0 warned, 3 passed, 3 skipped" in out
 
 
 # --- skipped -----------------------------------------------------------------------------
@@ -139,9 +140,9 @@ def test_no_integrity_section_is_skipped_not_passed(write_h5ad, write_contract, 
         ["check", str(write_h5ad()), "--contract", str(write_contract({"version": 1}))], capsys
     )
     assert code == 0
-    assert out.count("SKIP") == 2
+    assert out.count("SKIP") == 6
     assert "PASS" not in out
-    assert "0 failed, 0 warned, 0 passed, 2 skipped" in out
+    assert "0 failed, 0 warned, 0 passed, 6 skipped" in out
     assert "no `integrity:` section" in out
 
 
@@ -149,7 +150,7 @@ def test_an_undeclared_key_is_skipped_not_passed(write_h5ad, write_contract, cap
     contract = write_contract({"version": 1, "integrity": {"require_unique_obs_index": True}})
     code, out, _ = run(["check", str(write_h5ad()), "--contract", str(contract)], capsys)
     assert code == 0
-    assert "0 failed, 0 warned, 1 passed, 1 skipped" in out
+    assert "0 failed, 0 warned, 2 passed, 4 skipped" in out
 
 
 def test_a_false_requirement_is_skipped_not_passed(write_h5ad, write_contract, capsys):
@@ -158,7 +159,7 @@ def test_a_false_requirement_is_skipped_not_passed(write_h5ad, write_contract, c
     contract = write_contract({"version": 1, "integrity": {"require_unique_obs_index": False}})
     code, out, _ = run(["check", str(target), "--contract", str(contract)], capsys)
     assert code == 0
-    assert "0 failed, 0 warned, 0 passed, 2 skipped" in out
+    assert "0 failed, 0 warned, 1 passed, 5 skipped" in out
 
 
 # --- --json --------------------------------------------------------------------------------
@@ -173,7 +174,7 @@ def test_json_envelope_exit_code_matches_the_returned_code(write_h5ad, write_con
     assert code == 1
     assert payload["exit_code"] == 1
     assert payload["target"] == str(target)
-    assert sum(payload["counts"].values()) == len(payload["checks"]) == 2
+    assert sum(payload["counts"].values()) == len(payload["checks"]) == len(CHECK_IDS)
     failing = next(check for check in payload["checks"] if check["status"] == "fail")
     assert failing["id"] == OBS
     assert failing["details"]["duplicated_labels"] == ["cell_0"]
@@ -183,7 +184,7 @@ def test_json_mode_prints_no_human_summary(write_h5ad, write_contract, capsys):
     _, out, _ = run(
         ["check", str(write_h5ad()), "--contract", str(write_contract(UNIQUE_INDICES)), "--json"], capsys
     )
-    assert json.loads(out)["counts"]["pass"] == 2
+    assert json.loads(out)["counts"]["pass"] == 3
     assert "passed," not in out
 
 
@@ -240,7 +241,7 @@ def test_an_h5ad_without_x_is_still_readable(write_h5ad_without_x, write_contrac
         ["check", str(write_h5ad_without_x()), "--contract", str(write_contract(UNIQUE_INDICES))], capsys
     )
     assert code == 0, err
-    assert "0 failed, 0 warned, 2 passed, 0 skipped" in out
+    assert "0 failed, 0 warned, 3 passed, 3 skipped" in out
 
 
 def test_backed_and_in_memory_agree_on_the_same_file(write_h5ad, write_contract, capsys):
@@ -311,7 +312,7 @@ def test_a_non_ascii_label_does_not_crash_a_legacy_console(write_h5ad, write_con
     )
     assert completed.returncode == 1, completed.stderr
     assert "UnicodeEncodeError" not in completed.stderr
-    assert "1 failed, 0 warned, 1 passed, 0 skipped" in completed.stdout
+    assert "1 failed, 0 warned, 2 passed, 3 skipped" in completed.stdout
 
 
 def test_two_processes_with_different_hash_seeds_agree_byte_for_byte(write_h5ad, write_contract):
