@@ -25,7 +25,6 @@ in-memory API, so touching one directly would pass in memory and break on the fi
 from __future__ import annotations
 
 import math
-import numbers
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -34,6 +33,19 @@ import numpy as np
 
 from scguard import matrix
 from scguard.results import CheckResult, Status
+from scguard.values import (
+    MAX_NAMED_VALUES,
+    as_real,
+    capped,
+    column_values,
+    is_integral,
+    is_label_value,
+    is_number_value,
+    is_text_value,
+    named_values,
+    plain,
+    usable_as_boolean,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from scguard.contract import Contract
@@ -42,7 +54,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 MAX_NAMED_DUPLICATES = 5
 
 #: How many offending or missing values one message or detail entry names before "+N more".
-MAX_NAMED_VALUES = 5
 
 #: How many of an axis's actual column names are listed when a declared one is absent.
 MAX_NAMED_COLUMNS = 10
@@ -381,88 +392,6 @@ KINDS: tuple[str, ...] = ("boolean", "categorical", "float", "integer", "numeric
 _NUMERIC_KINDS = frozenset({"float", "integer", "numeric"})
 
 
-def _is_boolean_value(value: Any) -> bool:
-    """Is this value a boolean? Asked of the value, never of a dtype.
-
-    `np.bool_` is not a `bool` subclass, so both are named. A `"True"` *string* is deliberately
-    not a boolean: coercing one returns True for `"False"` as well, which is how a broken split
-    passes a partition check (docs/plan.md, convention E).
-    """
-    return isinstance(value, bool | np.bool_)
-
-
-def _real(value: Any) -> float | None:
-    """The value as a float, or `None` when it is not a real number.
-
-    Booleans are not numbers here. They convert to 0 and 1 without complaint, and letting them
-    through would make `kind: integer` silently true of every flag column.
-    """
-    if _is_boolean_value(value) or isinstance(value, str):
-        return None
-    if isinstance(value, numbers.Real):
-        return float(value)
-    return None
-
-
-def _is_integral(value: Any) -> bool:
-    """Does this value hold a whole number? `3`, `3.0` and `np.int64(3)` do; `1.5` does not."""
-    if _is_boolean_value(value) or isinstance(value, str):
-        return False
-    if isinstance(value, numbers.Integral):
-        # Exact for an int of any size, which a float round trip would not be.
-        return True
-    real = _real(value)
-    return real is not None and math.isfinite(real) and real == math.floor(real)
-
-
-def _is_label_value(value: Any) -> bool:
-    """Can this value serve as a discrete label -- a string, a boolean or a whole number?"""
-    return isinstance(value, str) or _is_boolean_value(value) or _is_integral(value)
-
-
-def _plain(value: Any) -> Any:
-    """A detail-safe copy of a value: JSON types survive, anything else becomes its text.
-
-    Determinism, not decoration: `repr(np.int64(3))` has changed between numpy majors, so a
-    message built from raw values would differ between CI legs for no reason.
-    """
-    if value is None or isinstance(value, str | float):
-        return value
-    if _is_boolean_value(value):
-        return bool(value)
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    if isinstance(value, numbers.Real):
-        return float(value)
-    return str(value)
-
-
-def _capped(values: Sequence[Any]) -> list[Any]:
-    """The first few values, made detail-safe. Order is the caller's; it is never sorted here."""
-    return [_plain(value) for value in values[:MAX_NAMED_VALUES]]
-
-
-def _named(values: Sequence[Any], total: int | None = None) -> str:
-    """`'a', 'b' (+3 more)` -- what a message says about a capped list."""
-    total = len(values) if total is None else total
-    text = ", ".join(repr(_plain(value)) for value in values[:MAX_NAMED_VALUES])
-    extra = total - min(len(values), MAX_NAMED_VALUES)
-    return f"{text} (+{extra} more)" if extra > 0 else text
-
-
-def _column_values(column: Any) -> tuple[np.ndarray, int]:
-    """A column's non-null values as plain objects, plus how many nulls it has.
-
-    Everything downstream judges *these*, never the column's dtype. `to_numpy(dtype=object)`
-    decodes a pandas Categorical to the labels it stands for, so an object-of-strings column
-    and the Categorical the same column becomes after an `.h5ad` round trip arrive here
-    identical -- which is what makes the two CI pandas majors unable to change a verdict.
-    """
-    is_null = np.asarray(column.isna(), dtype=bool)
-    objects = np.asarray(column.to_numpy(dtype=object), dtype=object)
-    return objects[~is_null], int(is_null.sum())
-
-
 def _fail(issue: str, **fields: Any) -> dict[str, Any]:
     return {"issue": issue, "severity": "fail", **fields}
 
@@ -471,35 +400,15 @@ def _warn(issue: str, **fields: Any) -> dict[str, Any]:
     return {"issue": issue, "severity": "warn", **fields}
 
 
-def _usable_as_boolean(value: Any) -> bool:
-    """True/False, or a number that is exactly 0 or 1.
-
-    Measured (docs/plan.md, convention E): `1.0`/`0.0` coerce to a boolean correctly, while
-    `"False"` coerces to True because a non-empty string is truthy. So the text form is not
-    usable as a boolean and is not accepted here.
-    """
-    return _is_boolean_value(value) or _real(value) in (0.0, 1.0)
-
-
-def _is_text_value(value: Any) -> bool:
-    """Is the value itself a string?"""
-    return isinstance(value, str)
-
-
-def _is_number_value(value: Any) -> bool:
-    """Is the value a real number (a boolean is not)?"""
-    return _real(value) is not None
-
-
 #: What each `kind:` asks of one value, and how a message words it. A table rather than a chain
 #: of comparisons so that nothing in this module compares anything against a type name at all.
 _KIND_TESTS: dict[str, tuple[Any, str]] = {
-    "boolean": (_usable_as_boolean, "boolean (true/false, or exactly 0/1)"),
-    "categorical": (_is_label_value, "a discrete label (text, boolean or whole number)"),
-    "float": (_is_number_value, "a number"),
-    "integer": (_is_integral, "a whole number"),
-    "numeric": (_is_number_value, "a number"),
-    "text": (_is_text_value, "text"),
+    "boolean": (usable_as_boolean, "boolean (true/false, or exactly 0/1)"),
+    "categorical": (is_label_value, "a discrete label (text, boolean or whole number)"),
+    "float": (is_number_value, "a number"),
+    "integer": (is_integral, "a whole number"),
+    "numeric": (is_number_value, "a number"),
+    "text": (is_text_value, "text"),
 }
 
 
@@ -512,7 +421,7 @@ def _kind_problems(kind: Any, values: np.ndarray) -> list[dict[str, Any]]:
     """
     test = _KIND_TESTS.get(kind) if isinstance(kind, str) else None
     if test is None:
-        return [_fail("unknown_kind", kind=_plain(kind), known_kinds=list(KINDS))]
+        return [_fail("unknown_kind", kind=plain(kind), known_kinds=list(KINDS))]
     usable, wanted = test
     bad = [value for value in values if not usable(value)]
 
@@ -524,13 +433,13 @@ def _kind_problems(kind: Any, values: np.ndarray) -> list[dict[str, Any]]:
                 kind=kind,
                 expected=wanted,
                 n_offending=len(bad),
-                offending_values=_capped(bad),
+                offending_values=capped(bad),
             )
         )
     if kind in _NUMERIC_KINDS:
         # An infinity in a column someone declared numeric is as silent a bug as a null: every
         # bound it is compared against is False, and every mean computed from it is `inf`.
-        infinite = [value for value in values if (real := _real(value)) is not None and math.isinf(real)]
+        infinite = [value for value in values if (real := as_real(value)) is not None and math.isinf(real)]
         if infinite:
             problems.append(_fail("non_finite_values", n_offending=len(infinite)))
     return problems
@@ -555,11 +464,11 @@ def _levels_problems(spec: Mapping[str, Any], n_levels: int | None) -> list[dict
         if key not in spec:
             continue
         bound = spec[key]
-        if not _is_integral(bound):
-            problems.append(_fail("malformed_spec", key=key, value=_plain(bound), expected="a whole number"))
+        if not is_integral(bound):
+            problems.append(_fail("malformed_spec", key=key, value=plain(bound), expected="a whole number"))
             continue
-        if fails(_real(bound)):
-            problems.append(_fail(issue, key=key, bound=_plain(bound), n_levels=n_levels))
+        if fails(as_real(bound)):
+            problems.append(_fail(issue, key=key, bound=plain(bound), n_levels=n_levels))
     return problems
 
 
@@ -569,22 +478,22 @@ def _bound_problems(spec: Mapping[str, Any], values: np.ndarray) -> list[dict[st
     if not keys:
         return []
     problems = []
-    non_numeric = [value for value in values if _real(value) is None]
+    non_numeric = [value for value in values if as_real(value) is None]
     if non_numeric:
         return [
             _fail(
                 "bounds_need_numeric",
                 keys=keys,
                 n_offending=len(non_numeric),
-                offending_values=_capped(non_numeric),
+                offending_values=capped(non_numeric),
             )
         ]
     for key, issue in (("min", "below_min"), ("max", "above_max")):
         if key not in spec:
             continue
         bound = spec[key]
-        if _real(bound) is None:
-            problems.append(_fail("malformed_spec", key=key, value=_plain(bound), expected="a number"))
+        if as_real(bound) is None:
+            problems.append(_fail("malformed_spec", key=key, value=plain(bound), expected="a number"))
             continue
         # Compared against the stored values themselves, not a rounded copy: an int64 beyond
         # 2**53 would change value on the way through a float.
@@ -594,9 +503,9 @@ def _bound_problems(spec: Mapping[str, Any], values: np.ndarray) -> list[dict[st
                 _fail(
                     issue,
                     key=key,
-                    bound=_plain(bound),
+                    bound=plain(bound),
                     n_offending=len(outside),
-                    offending_values=_capped(outside),
+                    offending_values=capped(outside),
                 )
             )
     return problems
@@ -613,7 +522,7 @@ def _values_problems(spec: Mapping[str, Any], values: np.ndarray) -> list[dict[s
         return []
     declared = spec["values"]
     if isinstance(declared, str) or not isinstance(declared, Sequence):
-        return [_fail("malformed_spec", key="values", value=_plain(declared), expected="a list of values")]
+        return [_fail("malformed_spec", key="values", value=plain(declared), expected="a list of values")]
     try:
         allowed = set(declared)
         observed = set(values.tolist())
@@ -626,16 +535,14 @@ def _values_problems(spec: Mapping[str, Any], values: np.ndarray) -> list[dict[s
         problems.append(
             _fail(
                 "unexpected_values",
-                declared_values=[_plain(value) for value in declared][:MAX_NAMED_VALUES],
+                declared_values=[plain(value) for value in declared][:MAX_NAMED_VALUES],
                 n_offending=len(unexpected),
-                offending_values=_capped(unexpected),
+                offending_values=capped(unexpected),
             )
         )
     never_seen = sorted(allowed - observed, key=repr)
     if never_seen:
-        problems.append(
-            _warn("missing_values", n_missing=len(never_seen), missing_values=_capped(never_seen))
-        )
+        problems.append(_warn("missing_values", n_missing=len(never_seen), missing_values=capped(never_seen)))
     return problems
 
 
@@ -686,7 +593,7 @@ def _judge_column(frame: Any, name: str, spec: Any) -> dict[str, Any]:
         return entry
 
     column = frame[by_name[name][0]]
-    values, n_null = _column_values(column)
+    values, n_null = column_values(column)
     entry["present"] = True
     # Information only. No verdict anywhere below is a statement about this string.
     entry["stored_dtype"] = str(column.dtype)
@@ -732,10 +639,10 @@ def _problem_text(entry: Mapping[str, Any], problem: Mapping[str, Any], *, axis:
     if issue == "unknown_kind":
         return f"unknown kind {problem['kind']!r} (known: {', '.join(problem['known_kinds'])})"
     if issue == "kind":
-        named = _named(problem["offending_values"], problem["n_offending"])
+        offending = named_values(problem["offending_values"], problem["n_offending"])
         return (
             f"{problem['n_offending']} value(s) are not {problem['expected']} "
-            f"(stored as {entry['stored_dtype']}): {named}"
+            f"(stored as {entry['stored_dtype']}): {offending}"
         )
     if issue == "non_finite_values":
         return f"{problem['n_offending']} infinite value(s)"
@@ -746,27 +653,27 @@ def _problem_text(entry: Mapping[str, Any], problem: Mapping[str, Any], *, axis:
     if issue == "below_min":
         return (
             f"{problem['n_offending']} value(s) below `min: {problem['bound']}`: "
-            f"{_named(problem['offending_values'], problem['n_offending'])}"
+            f"{named_values(problem['offending_values'], problem['n_offending'])}"
         )
     if issue == "above_max":
         return (
             f"{problem['n_offending']} value(s) above `max: {problem['bound']}`: "
-            f"{_named(problem['offending_values'], problem['n_offending'])}"
+            f"{named_values(problem['offending_values'], problem['n_offending'])}"
         )
     if issue == "bounds_need_numeric":
         return (
             f"`{'`/`'.join(problem['keys'])}` needs numbers, but {problem['n_offending']} value(s) "
-            f"are not: {_named(problem['offending_values'], problem['n_offending'])}"
+            f"are not: {named_values(problem['offending_values'], problem['n_offending'])}"
         )
     if issue == "unexpected_values":
         return (
             f"{problem['n_offending']} value(s) outside the declared set: "
-            f"{_named(problem['offending_values'], problem['n_offending'])}"
+            f"{named_values(problem['offending_values'], problem['n_offending'])}"
         )
     if issue == "missing_values":
         return (
             f"{problem['n_missing']} declared value(s) never occur: "
-            f"{_named(problem['missing_values'], problem['n_missing'])}"
+            f"{named_values(problem['missing_values'], problem['n_missing'])}"
         )
     return f"{issue} {problem}"  # pragma: no cover - every issue above has a clause
 
@@ -820,7 +727,7 @@ def _check_columns_declared(adata: Any, contract: Contract, *, axis: str, check_
         "columns": columns,
     }
 
-    available = _named(actual, len(actual)) if actual else "no columns at all"
+    available = named_values(actual, len(actual)) if actual else "no columns at all"
     clauses = [
         f"`{entry['column']}` {_problem_text(entry, problem, axis=axis, available=available)}"
         for entry in columns
