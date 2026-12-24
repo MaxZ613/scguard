@@ -1,0 +1,103 @@
+# A starting-point scguard contract.
+#
+# Copy it, delete what does not apply to your data, and change every threshold to one you can
+# defend. The numbers here are not recommendations: scguard keeps no defaults of its own for the
+# things that are judgement calls, which is why they live in this file and not in the code.
+#
+# Two rules worth knowing before you edit:
+#
+#   * A section you leave out is `skipped`, never `pass`. Deleting `split:` does not mean "the
+#     split is fine", it means nobody looked. The summary counts skips separately and says so.
+#   * An unknown key is an error (exit 2), not a warning. `log_normalised` next to
+#     `log_normalized` would otherwise read as all-green with a check quietly switched off, so
+#     scguard refuses to run instead. A repeated key and an unknown representation kind are
+#     errors for the same reason.
+#
+# Run it:  scguard check data.h5ad --contract contract.yaml
+
+version: 1  # the contract schema version; v1 is the only one that exists
+
+integrity:
+  # Cheap structural facts. Only `allow_nan` / `allow_inf` read the matrix at all.
+  require_unique_obs_index: true  # duplicate cell ids break every join downstream
+  require_unique_var_index: true  # duplicate gene ids silently double a gene's signal
+  allow_nan: false                # an X full of NaN trains a model that outputs NaN
+  allow_inf: false                # inf usually means a division by a zero library size
+  # Orientation is judged from the shape of your identifiers, never from n_obs vs n_vars.
+  # No evidence either way is a warn; it is never a pass.
+  check_orientation: true
+
+  # Columns you rely on downstream. A column declared here but absent is a failure -- that is
+  # the point: it is how you find out that a merge dropped it.
+  # Kinds: boolean, categorical, float, integer, numeric, text.
+  obs_columns:
+    donor_id: { kind: categorical, min_levels: 2 }        # one donor is not a cohort
+    split: { kind: categorical, values: [train, test] }   # exactly these labels, nothing else
+
+representation:
+  # What each matrix is supposed to be. These two keys decide whether a matrix is judged at
+  # all: with no `X:` and no `layers:` entry, all three representation checks skip and the
+  # matrix goes unread. Known kinds: raw_counts, log_normalized, scaled.
+  X: raw_counts
+  layers:
+    logcounts: log_normalized  # a layer named here but absent is reported, not ignored
+
+  raw_counts:
+    # 0.0 means integral counts only. Raise it only if you know why your counts are fractional
+    # (SoupX, scVI denoising); a generous allowance here is exactly how an already-normalised
+    # matrix slips past as raw counts.
+    max_fractional_entries: 0.0
+
+  log_normalized:
+    # `auto` tries e, 2 and 10 and reports which one fits. Declare `e`, `2` or `10` if you know
+    # it: a declared base that does not fit the data is a failure, not a silent re-fit.
+    # (`target:` is accepted and reported but not judged on in v1 -- a recovered depth moves
+    # with an unknown pseudocount, while the row-sum CV does not.)
+    base: auto
+    # How evenly normalised the rows must be. 0.01 is tight, for a pipeline that really did
+    # normalise every cell to a fixed depth. Loosen it before you start excusing failures.
+    row_sum_cv_max: 0.01
+    value_max: 50  # a log-scale value above this is not log-scale data
+
+  # `scaled:` is deliberately absent, so `representation.scaled` reports `skipped` on every run
+  # of this contract. That is honest: nothing above declares a scaled matrix, so there is
+  # nothing to judge. Add the section and a `scaled` entry under `X:`/`layers:` together, or
+  # neither does anything.
+
+split:
+  # Split hygiene. `split.no_overlap` is the donor-leakage check: the same donor on both sides
+  # of a train/test split, every metric optimistic, nothing raised.
+  columns: [split]            # obs columns whose labels name the splits
+  require_partition: true     # every cell must land in exactly one split
+  # The units that must not be shared across splits. Add `batch` if your batches are
+  # confounded with what you are predicting.
+  no_overlap_on: [donor_id]
+  min_groups_per_stratum: 2   # a split holding one donor cannot be evaluated on
+  # The other spelling of a split: one boolean column per side. Text "True"/"False" from a CSV
+  # round trip is a hard failure here and is never read as a boolean.
+  # boolean_columns: [is_train]
+
+diff:
+  # Only `scguard diff pre.h5ad post.h5ad` reads this section; `scguard check` never does.
+  min_cell_retention: 0.5     # a filter that drops more than half the cells wants explaining
+  min_gene_retention: 0.1     # HVG selection legitimately keeps ~2000 genes out of 30000
+  # Layers the step promised not to touch. An in-place overwrite of `layers["counts"]` by a
+  # normalisation step is the bug this one exists for.
+  protected_layers: [counts]
+  max_density_drop: 0.2       # a sparse matrix that suddenly densified, or the reverse
+
+  # Uncomment when the step you are diffing aggregates cells into groups -- a pseudobulk by
+  # donor, say. It switches on `diff.counts_conserved`, which compares each group's per-gene
+  # totals in pre against that group's own row in post. Exact, no threshold, and the only check
+  # that catches right totals landing on the wrong rows.
+  # obs_aggregated_by: donor_id
+
+# Pin a check to a different severity where your pipeline has a known, accepted exception.
+# Values: fail, warn, skip. Check ids are append-only and never renamed, so a pin keeps working
+# across versions -- that is what they are for. An id scguard does not know is an error, so a
+# pin left behind by a retired check cannot sit here doing nothing.
+#
+# severity:
+#   integrity.orientation_plausible: warn   # bare gene symbols give no evidence either way
+#   diff.density: skip                      # this step densifies on purpose
+severity: {}
