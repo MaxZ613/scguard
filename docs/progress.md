@@ -7,8 +7,8 @@ review, finishes or is blocked. Format: `<the dashboard's conventions doc>`, sec
 stage: 2a
 step_id: stage2a-orientation
 step: the orientation check -- is the matrix stored cells x genes at all
-state: in_progress
-updated: 2026-12-23
+state: done
+updated: 2026-12-24
 ```
 
 ## Stages

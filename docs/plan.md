@@ -421,6 +421,56 @@ exit 2. Moving it means moving the `KINDS` tuple there too, since the schema mus
 stage will hit the same wall, and a hand-updated tally is a silent trap: a future builder can make
 a failing count pass without noticing it changed for the wrong reason. 2b fixes the mechanism.
 
+### What 2a-orientation settled (2026-12-24)
+
+The headline case of the whole audit now has a check: `integrity.orientation_plausible`, on the
+contract key `check_orientation`. Five rulings came out of building it.
+
+**A shape is not evidence.** Nothing in the check compares `n_obs` with `n_vars`, and every message
+ends by saying the shape "was not used as evidence". A 500-cell x 2000-gene file is ordinary; a
+check that counted axes would raise a false alarm on half the real files in existence and would be
+right only by accident on the rest.
+
+**A morphology that two things share decides nothing.** The brief made gene-symbol morphology
+decisive. A fresh reviewer found that this returns a confident `PASS` on a mouse plate stored
+genes x wells, because `A1 ... P24` satisfies the symbol shape -- this project's own bug class,
+committed by the check written to catch it. No regex separates the gene `H19` from the well `H12`,
+or `TP53` from the condition `CTRL1`. A majority of symbols now reads `genes_provisional`, which
+becomes `genes` only when the same axis carries a gene-only column or the other axis reads as
+cells, and `unknown` otherwise. The promotion is status-neutral across all nine decision-table
+entries -- it changes which reason is reported, never a verdict -- which is what keeps the ordinary
+barcodes x symbols file passing.
+
+**What identifies a barcode is the run of bases, not the decoration around it.** The first shape
+allowed one prefix and one suffix, so `10X_P7_4_...-1`, `...-1-0` and `...-1-TSP2` came back
+indeterminate or, worse, read as symbols. Any number of segments is now allowed around a run of
+12 or more `ACGTN`, which no gene identifier has.
+
+**An axis-name list may only hold names that cannot belong to both axes.** `n_cells` was in the
+gene list -- it is `var`'s after `filter_genes`. It is also the standard `obs` column of a
+pseudobulk object (how many cells went into this row), so it says nothing and now contributes
+zero. The same rule already kept `total_counts` and `batch` out.
+
+**An axis the check cannot read is never a pass.** Unknown against unknown is a `warn` whose
+message says plainly that every per-cell verdict on the file may be a statement about genes. This
+will look noisy on in-house naming schemes, and that is the intended trade: the alternative is the
+silence this package exists to break.
+
+**Known residue, recorded rather than papered over:** a guide-capture matrix stored features x
+cells can still pass confidently -- 20-nt protospacers read as barcodes and wells as symbols, so
+both axes carry positive, mutually corroborating evidence. Only a biological claim separates a bare
+20-mer from a cell barcode, and plan.md puts biological claims out of scope. Stage 4 documents it.
+
+**Organism-specific accessions** (`FBgn`, `WBGene`, `AT1G`, `Zm00001d`) would each be decisive and
+would turn a warning into a pass on fly, worm, Arabidopsis and maize files. Append-only addition,
+one test per organism, no new check id and no contract change -- taken when someone needs it.
+
+**The derived-tally mechanism was tested by this merge, which is what it was for.** The branch left
+`tests/test_cli.py` alone with 11 tallies failing, each off by exactly one `skipped`; main had
+replaced those tallies with a helper that reads `len(CHECK_IDS)`. The two met at the merge and all
+30 tests passed with nothing edited to make them pass. Registering a check is now a one-line change
+to the registry, and the tests only speak up when a *verdict* moves.
+
 ## Threshold calibration status
 
 Every numeric default above is **uncalibrated** and documented as such in the README. That is
