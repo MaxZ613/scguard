@@ -431,3 +431,60 @@ not merely across the cohort), and the pooled description now records what shipp
 Tests: 104 in `tests/test_diff.py` (83 pre-existing, unchanged); **977 in the full suite, 0 failed**,
 on the merged commit; ruff clean. One pre-existing warning in `tests/test_cli.py:256` is anndata's
 own, from a fixture that writes duplicate obs names on purpose -- not from this change.
+
+## Round 7 -- the front door, and the first wheel this project ever installed (`4f15f47`, merged `55f09bd`)
+
+Stage 5 opened in two lanes with no file overlap: the front door (README, sample contract,
+packaging) and `diff`'s own orientation precondition. Both briefs were committed and pushed
+*before* their worktrees were cut, so each builder's base contains its own brief -- the thing round
+6 found missing.
+
+**The wheel check is what this round bought.** Every test run in this project's life had used an
+editable install of the source tree. That hides a whole class of defect: a subpackage left out of
+`packages.find`, a dropped `py.typed`, an entry point that does not resolve. A wheel was built,
+installed into a venv **outside** the checkout, and exercised with the checkout's `src/`
+unimportable -- the only arrangement in which the test means anything, since an editable install
+elsewhere makes a wheel that ships nothing at all look like it works. The proving line:
+
+```
+...\scratchpad\wheelcheck\Lib\site-packages\scguard\checks\diff.py
+```
+
+inside the venv, not the worktree. All 13 package files shipped, `py.typed` present, entry point
+resolving, both commands running end to end from there. **No packaging defects. `pyproject.toml`
+needed no change and no dependency change.** The one real risk of stage 5 turned out not to exist,
+which is worth knowing with certainty rather than assuming.
+
+**The README now carries output nobody retyped.** Three worked examples pasted from real runs of
+that installed wheel, including the pseudobulk whose group totals are all correct and all on the
+wrong rows -- the case round 6 taught the tool to name. `examples/contract.yaml` is the first
+contract in the repo anyone can copy; it parses against the real loader both as shipped and with
+the aggregation line uncommented (checked here, not taken on report).
+
+**Two findings of my own, fixed before the merge:**
+
+1. The status banner claimed **"977 passing tests"**. True that hour and false the next -- the
+   orientation lane adds tests as it lands. A README number nobody updates becomes precisely the
+   confident-wrong-claim this project exists to catch, so it went. The check count stays, because
+   it is a real surface and keeping it accurate is part of merging each lane.
+2. `src/scguard/__init__.py` said **"Public API arrives with stage 1."** Stage 1 shipped four stages
+   ago and brought no public API; the module still exports a version number and nothing else. It
+   now says what is true and points at the `--json` envelope as the versioned surface. Whether v1
+   ships an importable API at all stays the user's call and is **not** settled by that wording.
+
+Claims I checked rather than trusted: `LICENSE` exists; `requires-python` really is `>=3.11`; the
+check count really is 18; the sample contract parses; and the README's assertion that an unknown
+pinned check id is an error holds -- `_validate_severity` raises on any key outside `CHECK_IDS`
+(contract.py:279). My first probe of that last one called `parse_contract` with a path instead of
+parsed YAML and proved nothing; the code branch settles it.
+
+Targeted tests on the merge: **44 passed, 0 failed**. `ruff check` clean, 52 files formatted. CI
+green on `55f09bd`. The full suite is deliberately held for one run after the orientation lane
+merges, per the once-per-batch rule.
+
+**Known consequence, already scheduled.** The orientation lane adds a sixth `diff.*` id, which
+changes the tally line and adds a row in two of the three README examples. The builder anticipated
+it and left the fixture script (`<scratchpad>/make_readme_fixtures.py`) with a four-command
+re-paste recipe. **Re-pasting those two blocks is a required step of that merge, not a tidy-up** --
+a README example that disagrees with the tool is the same defect class as a check that passes
+without looking.
