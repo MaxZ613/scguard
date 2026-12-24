@@ -61,6 +61,14 @@ __all__ = [
 CHUNK_TARGET_BYTES = 64 * 1024 * 1024
 
 #: dtype kinds that cannot hold NaN or infinity, so questions about them need no pass at all.
+#:
+#: `checks/representation.py` defines a set with this name and the same three letters, and
+#: the two are deliberately not shared. This one means *cannot hold a non-finite value*; that
+#: one means *cannot hold a fractional part*. Those are different properties that happen to
+#: have the same answer for `b`, `i` and `u`, and numpy offers no kind that separates them --
+#: a fixed-point dtype would be finite-only and fractional, and `f2` is fractional and
+#: non-finite-capable. Folding them into one name would assert the two questions are one
+#: question, and the next kind added would answer one of them wrongly without a test failing.
 _EXACT_KINDS = frozenset("biu")
 
 #: The sparse formats whose row slice keeps its values in a plain array. anndata accepts only

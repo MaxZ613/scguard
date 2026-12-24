@@ -95,7 +95,13 @@ _UNJUDGED_KEYS: tuple[str, ...] = ("target",)
 #: Worst-wins ordering when several targets of one kind are judged under one id.
 _RANK: Mapping[Status, int] = {Status.SKIPPED: 0, Status.PASS: 1, Status.WARN: 2, Status.FAIL: 3}
 
-#: dtype kinds that cannot hold a fractional part or a non-finite value.
+#: dtype kinds that cannot hold a fractional part. Used only to answer integrality without
+#: reading the matrix.
+#:
+#: Not the same set as `matrix._EXACT_KINDS`, which carries the same name and the same three
+#: letters for a different reason: that one means *cannot hold a non-finite value*. See the
+#: note there before merging the two -- the agreement is a coincidence of numpy's kinds, not
+#: one property under two names.
 _EXACT_KINDS = frozenset("biu")
 
 #: How concentrated a matrix's negative values must be, as the share of them sitting on the

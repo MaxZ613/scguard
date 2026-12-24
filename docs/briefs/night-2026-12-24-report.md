@@ -210,3 +210,68 @@ precisely the gap.
 Recorded in `docs/plan.md` under "What stage 4 settled", including the correction to the
 design-time claim that conservation catches a wrong `groupby` key: it catches a key that changes
 *which cells are counted* and is blind to one that changes *which group a cell lands in*.
+
+---
+
+## Round 3 -- a silent pass in the contract loader (`d671dfd`)
+
+### For the user
+
+While the conservation fix was building, I went after a smaller item and found it was the same
+disease in a different organ.
+
+If you write `X: raw_count` in a contract -- singular, one letter short of `raw_counts` -- scguard
+used to accept the contract, decide that no matrix had been declared as anything, skip all three
+representation checks, print `0 failed, 0 warned, 0 passed, 13 skipped`, and exit 0. Your
+normalisation check never ran, and the only hint was a footer line saying a skip is not a pass.
+That is the exact failure the tool exists to catch, in the tool's own loader.
+
+It now stops at the contract: `unknown kind 'raw_count' (did you mean 'raw_counts'?)`, exit 2,
+before any data is read. I measured the old and new behaviour on the same file and the same
+contract rather than reasoning about it.
+
+One deliberate exception: a *column's* `kind:` (`donor_id: { kind: categorry }`) still fails at
+check time rather than at load time. That one already fails loudly and cannot be mistaken for a
+pass, and making it exit 2 instead of exit 1 changes what the exit codes mean -- your call, not
+mine, and it is on the stage-5 list.
+
+Nothing here needs you tonight.
+
+### How it was found
+
+Not by inspection. The previous builder had already written the defect into a docstring in
+`representation.py` and asked the planner for the fix:
+
+> A misspelled kind (`raw_count`) declares no kind at all, so all three checks skip and the file
+> goes unjudged while the run reads green-ish. The loader is the right place to reject it -- the
+> report asks the planner for that -- but until then it is at least said out loud here.
+
+And a test had been written to expire:
+
+> `X: raw_count` declares no kind at all, so all three checks skip and the matrix goes unjudged.
+> The loader should reject it; until it does, the skip at least says so.
+
+I had the request in the backlog as "move `KINDS` into `contract.py`", which is a layering note,
+not a defect. Reading it as written turned a tidy-up into a silent-pass fix.
+
+### The deferred `KINDS` item, closed in the other direction
+
+The backlog item itself was built on a false premise, which I checked before acting on it:
+`contract.py` imports neither `KINDS`. There are two unrelated tuples with that name --
+`integrity.KINDS` (column kinds) and `representation.KINDS` (representation kinds) -- and the
+schema validated neither. Moving either into `contract.py` would have forced `representation.py`
+to import the contract module at runtime, which it deliberately avoids (`Contract` is a
+`TYPE_CHECKING`-only import there). The loader imports the tuple from `checks.representation`
+instead, beside the `CHECK_IDS` it already imports from `checks`. The dependency stays one-way.
+
+### Gates run
+
+| Gate | Result |
+| --- | --- |
+| The four affected test files | **449 passed**, 0 failed, exit 0 |
+| The remaining contract-dependent files (`split`, `diff`, `report`, `results`) | **269 passed**, 0 failed, exit 0 |
+| ruff check / format | clean (after one import-order and one line-length fix) |
+| `plan.md`'s own example contract, parsed through the stricter loader | parses; all five sections |
+| `scguard check` with a misspelled kind, end to end | exit 2, names the typo, suggests `raw_counts` |
+| `scguard check` with the correct spelling, same file | exit 0, `representation.raw_counts PASS` |
+| CI on `4736715` (the envelope change), 3.11 / 3.12 / 3.13 | **success** |
