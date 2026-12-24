@@ -85,6 +85,7 @@ version: 1
 integrity:
   require_unique_obs_index: true
   require_unique_var_index: true
+  check_orientation: true     # catches a genes x cells matrix; see the convention section
   allow_nan: false            # in X and in every declared layer
   allow_inf: false
   obs_columns:
@@ -103,7 +104,9 @@ representation:
     max_fractional_entries: 0.0   # fraction of entries with |x - round(x)| > 0
   log_normalized:
     base: auto                # auto | e | 2 | 10   -- log2(CPM+1) is real, see below
-    target: auto              # auto | 1e4 | 1e6 | any number
+    # no `target:` key on purpose. The recovered depth is reported, never asserted: an
+    # unknown pseudocount shifts it by a constant (measured: 0.5 -> 9700 against a true
+    # 1e4) without disturbing the CV the check actually judges on.
     row_sum_cv_max: 0.01      # primary test; see below
     value_max: 50             # sanity bound only
   scaled:
@@ -116,7 +119,7 @@ split:
   # boolean_columns: [is_train, is_test]   # ... or indicator columns
   require_partition: true     # every cell in exactly one fold
   no_overlap_on: [donor_id, batch]
-  min_groups_per_stratum: 2
+  min_groups_per_stratum: 2   # counted in rows, never in declared levels; see below
 
 diff:
   obs_aggregated_by: null     # e.g. donor_id -- post is pseudobulk, not a cell subset
@@ -246,6 +249,79 @@ check here can claim, so it goes in stage 4 first rather than last.
 A fourth, smaller point: because the pipeline raises on normalised input, scguard's value at that
 boundary is not preventing a crash but naming it — "X looks log-normalised (base 2, target 1e6,
 row-sum CV 0.000000); the DE path expects raw counts" instead of a traceback from inside edgeR.
+
+## Assumed conventions, and the checks that must not assume them
+
+The `log2(CPM + 1)` find was not a one-off. The general shape is: **a check that assumes a
+convention, meets a file written under a different one, and returns a confident wrong verdict
+instead of an error.** It is the worst failure mode this tool has, because a wrong `pass` is
+indistinguishable from a right one and a wrong `fail` costs a user an afternoon.
+
+Six candidates were probed against anndata 0.14 on synthetic files. Four are real; two were my
+guesses and did not survive, which is worth as much.
+
+| # | Convention met | What a blind check reports | Real? |
+|---|---|---|---|
+| A | pseudocount is 0.5 or eps, not 1 | — | **no** |
+| B | `log2(CPM + 1)` instead of `log1p(CP10K)` | not normalised, on normalised data | yes |
+| C | matrix stored genes x cells | every per-cell statistic is really per-gene | yes |
+| D | a declared split level with zero rows | a stratum that does not exist reads as present | yes |
+| E | `is_train` stored as `"True"`/`"False"` | every row counts as train; a broken split passes | yes |
+| F | `.raw` kept at the full gene set | the checked matrix is not the trained matrix | not silent |
+
+**A, the one I was most confident about, is a non-issue, and the reason is worth keeping.** An
+unknown pseudocount does not disturb the row-sum CV at all: inverting `log(x + 0.5)` with `expm1`
+is wrong by `n_genes * (pc - 1)`, and since `n_genes` is the same for every row that error is the
+*same constant* for every row. Measured: pseudocounts 1.0, 0.5 and 1e-6 give row sums of exactly
+10000.000, 9700.000 and 9400.001, each with a spread of 7e-12 across 400 cells. It shifts the mean
+and leaves the standard deviation at zero. So the CV test is pseudocount-agnostic for free — but
+an *absolute* depth target is not, which is why `target:` is not a contract key. Judge the spread,
+report the number.
+
+**B is real and fixable by inference.** Taking the base that minimises the CV recovers the right
+one in every case (`log1p(CP10K)` -> e at CV 0.000000 against 0.059 and 0.252; `log2(CPM+1)` -> 2 at
+0.000000 against 0.086 and 0.551; `log10(CPM+1)` -> 10 at 0.000000 against 0.124 and 0.154), and on
+genuine raw counts the best base still scores 10.79, three orders of magnitude above any plausible
+threshold, so inference costs no false positives.
+
+**C is the quietest of the lot.** anndata wrote a 600x400 genes-by-cells file without a murmur, and
+a row-sum CV on it returns a perfectly well-formed 1.896785 that is a statement about genes. The
+contract-driven failure ("obs has no column `donor_id`") is true but names the wrong cause and
+sends the user looking in the wrong place. The fix is cheap and decisive: when a required `obs`
+column is missing, test whether swapping `obs` and `var` would satisfy the contract. It did here.
+`integrity.orientation_plausible` reports that as a `fail` saying the file looks transposed.
+
+**D cuts both ways, which is why it needs a rule rather than a patch.** An explicitly declared
+level with no rows survives a write/read round trip — `value_counts()` returns `test: 0` — so a
+check that asks "which levels are present" sees three strata where two exist. And subsetting does
+the opposite: dropping `val` left the declared categories as `['train']`, so a level the contract
+requires can vanish with the data unchanged. One rule covers both: **count rows, never declared
+levels.** `min_groups_per_stratum` and every `values:` check observe the column, not its dtype.
+
+**E survives the file format.** A text boolean comes back as `category`, and `.astype(bool)` on it
+returns 400 of 400 — every row is train, because a non-empty string is truthy, including
+`"False"`. A `require_partition` check built on that coercion passes on a split that does not
+partition anything. Floats `1.0`/`0.0` coerce correctly, so only the text case is dangerous.
+`split.column_dtype_usable` fails on it by name before any partition arithmetic runs.
+
+**F is loud enough to leave.** The shapes differ visibly (400x200 against 400x600), so it is a
+`warn` noting that `.raw` holds a different gene set, not a check with teeth.
+
+### The rule this gives the design
+
+> **A check establishes its own precondition before it reports a verdict.** Where it cannot
+> establish the convention it ran under, it reports `skipped` or `warn` with the numbers it
+> measured — never `pass` and never `fail`.
+
+This is the same rule as "an absent section is `skipped`, not `pass`", one level down: there, the
+check did not run; here, it ran against an assumption it never checked. Both produce a green tick
+that means nothing. Every check added from here states, in its docstring, the convention it
+assumes and how it establishes it.
+
+Two new check ids, both stage 2a or 3:
+
+- `integrity.orientation_plausible`
+- `split.column_dtype_usable`
 
 ## Threshold calibration status
 
