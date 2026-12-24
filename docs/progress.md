@@ -1,13 +1,14 @@
 # scguard — stage progress
 
 Mission Control reads the first `progress` block below. Keep it current: update it when a step starts, moves to
-review, finishes or is blocked. Format: `<the dashboard's conventions doc>`, section 1.
+review, finishes or is blocked. `state` must be one of `planned`, `building`, `reviewing`, `done`, `blocked` --
+anything else is not a state the reader knows. Format: `<the dashboard's conventions doc>`, section 1.
 
 ```progress
-stage: 2b
-step_id: stage2b-representation
-step: scale and representation checks -- raw_counts, log_normalized, scaled (stage 3 split hygiene runs alongside)
-state: in_progress
+stage: 4
+step_id: stage4-diff
+step: the diff command -- cell and gene retention, protected layers, density
+state: planned
 updated: 2026-12-24
 ```
 
@@ -23,8 +24,8 @@ See [plan.md](plan.md) for the full v1 plan.
 | 1 | Core: result model, strict contract loader, severity, report, `check` CLI, one real check | done |
 | 2a-matrix | `matrix.py` chunked adapter | done |
 | 2a-integrity | `checks/integrity.py`: shape, NaN/Inf, declared columns | done |
-| 2a-orientation | the genes x cells check | in progress |
-| 2b | `checks/representation.py` | planned |
-| 3 | `checks/split.py` | planned |
+| 2a-orientation | the genes x cells check | done |
+| 2b | `checks/representation.py` | done |
+| 3 | `checks/split.py` | done |
 | 4 | `checks/diff.py` + `diff` CLI | planned |
 | 5 | README examples, sample contract, offline packaging check | planned |

@@ -202,6 +202,64 @@ harmless (CV stays `0.000000`). So the check reports `warn`, with the measured C
 target in `details`, rather than `fail`, and the message names gene subsetting as the likely
 innocent cause. A user who knows their matrix is whole can pin it to `fail` via `severity`.
 
+### What stage 2b settled (2026-12-24)
+
+**A row-sum CV alone passes a matrix holding impossible values.** The CV above is a statement about
+row *sums*; five negative entries in 600 000 do not move it. The first implementation returned a
+confident `pass` on a matrix with negatives, which no log scale can hold. A check that reads only
+one statistic is blind to everything that statistic averages over.
+
+**The obvious repair is this package's own worst bug.** "`log_normalized` implies non-negative"
+holds only for `log1p`. Under `log(x + pc)` with `pc < 1` every structural zero maps to `log(pc)`,
+a legitimate negative -- so failing on any negative value assumes `pc == 1`, which is exactly the
+assumed-convention error in the section above, committed by the checker itself.
+
+**Floor mass does not separate the two.** The first discriminator asked what share of the matrix
+sits on its lowest value: high for a coherent `log(x + pc)`, near zero for centred data. Measured
+across a density sweep rather than at two endpoints, it collapses -- 300 x 2000, `log(CP10K + 0.01)`:
+
+| matrix | min | share at min | share negative | at_min / negatives |
+|---|---:|---:|---:|---:|
+| legitimate, Poisson(0.4) | -4.6052 | 0.669773 | 0.669773 | 1.000 |
+| legitimate, Poisson(2) | -4.6052 | 0.135310 | 0.135310 | 1.000 |
+| legitimate, Poisson(5) | -4.6052 | 0.006683 | 0.011242 | 0.577 |
+| legitimate, Poisson(20) | -0.6714 | **0.000002** | 0.000010 | under the guard |
+| z-scored | -2.7682 | **0.000002** | 0.669732 | 0.0000030 |
+| centred only | -1.1205 | 0.000292 | 0.669732 | 0.00044 |
+
+A legitimate dense matrix and a z-scored one measure **the same value**, 0.000002 -- equal, not
+merely close. The reason is structural: with few zero counts nothing maps to `log(pc)`, so there is
+no floor to find. No threshold separates those two rows, so this was not a constant to retune, and
+the failure band -- moderate-to-dense counts -- is where pseudobulk-shaped data lands.
+
+**What works is concentration, not mass.** Every coherent `log(x + pc)` puts *all* its negatives on
+exactly `log(pc)`, at any density; centred data spreads them. The last column separates the measured
+populations by over 1300x where floor mass left no gap at all. Cuts: under 100 negatives, too little
+evidence to judge; ratio >= 1e-2, a coherent floor; <= 1e-3, centred or scaled; between, ambiguous.
+A test pins both margins so a later change cannot quietly close one.
+
+**Verdicts, not just thresholds.** Negatives that cannot be read either way report `warn` naming both
+possibilities -- never `fail`. The cost is accepted and named: a handful of genuinely impossible
+values in an otherwise clean matrix now reads as uncertain rather than broken, because six honest
+negatives in a dense matrix and five corrupt ones in a clean matrix are the same measurement. This
+tool exists not to cry wolf on good files, so it under-calls the corruption.
+
+**`log_normalized` never passes raw counts (requirement 6, amended 2026-12-24).** A maximum past
+`value_max` cannot be a log value under any base or pseudocount, so it is a confident `fail` naming
+the measured maximum; a maximum inside the plausible log range is genuinely ambiguous and warns,
+naming gene subsetting as a possible innocent cause. The plan's 7.00-max fixture is the ambiguous
+case; a realistic counts matrix (max 82 when probed) fails.
+
+**The three new constants stay un-tunable in v1.** They are not user preferences: a user who loosens
+the concentration cut has not changed a tolerance, they have switched off the only thing that tells
+a log scale from a centred one. They are documented in the report with their measured margins, and
+`contract.py` does not whitelist them.
+
+**Known limit, measured and accepted.** The 100-negative guard is an absolute count, not a share, so
+on a small matrix the concentration of spread negatives is roughly `1/n` and the clause degrades to a
+warn rather than a fail. Less evidence, less confident verdict -- the right direction, but a
+share-based guard would behave better and needs a measurement on small files that has not been made.
+
 ## Stages
 
 | # | What | Done when |
@@ -535,8 +593,10 @@ legitimately emit fractional counts (alevin/kallisto EM, SoupX, decontX, CellBen
 
 The open question -- whether the three representation kinds cover what is actually produced -- was
 answered in words instead of with data (see above): raw counts throughout, plus `log2(CPM + 1)` in
-the feature tables. Pearson residuals and SCTransform output do not arise, so the negative-valued
-case stays out of v1. What is still worth one real file, late in stage 4: an end-to-end run over a
+the feature tables. Pearson residuals and SCTransform output do not arise as *declared* kinds, so
+neither is a representation kind in v1 -- but the negative-valued case did not stay out, because
+`log_normalized` has to tell a legitimate `log(x + pc)` negative from a centred matrix handed to it
+by mistake. Stage 2b measured that boundary (see above) rather than assuming it. What is still worth one real file, late in stage 4: an end-to-end run over a
 genuine pseudobulk step, to confirm count conservation holds on real data as it does on fixtures.
 
 ## Risks

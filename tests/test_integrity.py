@@ -1136,8 +1136,14 @@ def test_orientation_reads_no_matrix() -> None:
 
 
 def test_orientation_is_registered_and_runs_with_the_rest() -> None:
-    assert CHECK_IDS[-1] == ORIENTATION
-    assert len(CHECK_IDS) == 7
+    """Registered once, and actually runs in the default set.
+
+    Deliberately not pinned to a position or a count. `CHECK_IDS` is append-only by design, so
+    "is last" and "there are seven" are facts about when this test was written, not about the
+    registry -- the next stage appends and they break while nothing is wrong. What is worth
+    pinning is that the id is there exactly once and that running everything produces it.
+    """
+    assert CHECK_IDS.count(ORIENTATION) == 1
     results = run_checks(make(), contract_of({"check_orientation": True}))
     assert {result.id for result in results} == set(CHECK_IDS)
     assert next(r for r in results if r.id == ORIENTATION).status is Status.PASS
