@@ -1,7 +1,7 @@
 # Stage 4 — `scguard diff <pre.h5ad> <post.h5ad>`
 
-**Base:** `<BASE>` must be an ancestor of your `HEAD`. Check with
-`git merge-base --is-ancestor <BASE> HEAD` before writing anything. Wrong base: stop.
+**Base:** `cd893b2` must be an ancestor of your `HEAD`. Check with
+`git merge-base --is-ancestor cd893b2 HEAD` before writing anything. Wrong base: stop.
 **Model:** Opus. **Budget:** 3 hours, queue time included.
 **Standing rules:** `docs/briefs/COMMON.md`. Read it first.
 

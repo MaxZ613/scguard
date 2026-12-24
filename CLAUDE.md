@@ -79,6 +79,22 @@ Every pytest run appends two lines to `.mc/test-runs.jsonl` (git-ignored, local 
 `tools/test_record_pytest.py`, loaded from the root `conftest.py`. `MC_TEST_RECORD=0` turns recording off for a run.
 Recording never fails a run.
 
+### The pinned-library leg
+
+CI resolves materially different dependency sets per Python version (scipy 1.18 and pandas 3 ship no
+cp311 wheel), so a suite that is green here can fail on 3.11. Before a merge to `main`, run the suite
+once more against CI's older set, in a throwaway venv built outside the checkout:
+
+```
+<python3.13> -m venv <scratch>/pinned
+<scratch>/pinned/Scripts/python.exe -m pip install -q "pandas==2.3.3" "anndata==0.12.19" "scipy==1.17.1"
+<scratch>/pinned/Scripts/python.exe -m pip install -q -e .
+```
+
+It is a 3.13 interpreter holding 3.11's library versions, so it covers the library differences but not
+the interpreter's own; the real 3.11 leg is CI's job. Keep it outside the checkout so it is never
+mistaken for `.venv`.
+
 ## House rules
 
 - **When a step starts, moves to review, finishes or is blocked, update the block in `docs/progress.md`.**

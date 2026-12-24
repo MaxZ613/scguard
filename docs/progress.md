@@ -8,7 +8,7 @@ anything else is not a state the reader knows. Format: `<the dashboard's convent
 stage: 4
 step_id: stage4-diff
 step: the diff command -- cell and gene retention, protected layers, density
-state: planned
+state: building
 updated: 2026-12-24
 ```
 
