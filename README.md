@@ -136,6 +136,39 @@ The honest version of the same step passes the check on the same contract (`0 fa
 4 passed, 1 skipped` — the warn is the density rise, which an aggregating sum is expected to
 produce).
 
+### When it cannot tell which axis is which
+
+Every verdict above about "cells" or "genes" rests on one assumption: that each file is stored
+cells x genes. `anndata` does not enforce that, and writes a genes-by-cells file without
+complaint. So `diff` establishes it first, and the three checks whose claim names an axis stand
+down when it does not hold — they report the number they measured, as a warn, with the name
+withdrawn:
+
+```
+scguard diff cohort_T.h5ad -> post_T.h5ad
+
+  WARN  diff.cell_retention         cell retention 0.9000 (180 of 200 pre.obs_names) is at or above `diff.min_cell_retention` 0.5000, but neither file reads as stored cells x genes, so this was measured over `obs` with nothing establishing that `obs` holds cells: read it as a statement about whatever `obs` carries until `diff.orientation_plausible` in this same run comes back `pass`
+  PASS  diff.density                density 0.2782 -> 0.2782 (+0.0000) over the 180 x 250 intersection of retained ids, within `diff.max_density_drop` 0.2000
+  WARN  diff.gene_retention         gene retention 0.8333 (250 of 300 pre.var_names) is at or above `diff.min_gene_retention` 0.1000, but [...]
+  FAIL  diff.orientation_plausible  neither file reads as stored cells x genes, so any verdict in this run about the cell axis is about the gene axis and the other way round: pre is stored genes x cells [...]
+  PASS  diff.protected_layers       1 protected layer(s) unchanged in value: counts
+
+  1 failed, 2 warned, 2 passed, 1 skipped
+```
+
+Those two passes are not an oversight. `diff.density` and `diff.protected_layers` intersect both
+axes and compare the same entries whichever way round a file is stored — measured, not assumed:
+`0.2782 -> 0.2782` either way. Their greens are true here, so warning them would be a false claim
+in the other direction. The `warn` carries `details["reason"] == "orientation_unestablished"`, so
+a consumer can branch on it without reading prose.
+
+**The case to know about:** a pair whose labels say nothing either way — no recognisable barcodes
+or gene identifiers on either axis — is a warn, not a failure, because no evidence is not evidence
+of fault. Such a run ends `0 failed, 3 warned` and **exit 0**, with every axis-named number in it
+resting on nothing. Ordinary files are fine: 10x barcodes and gene symbols read correctly. But if
+you gate CI on the exit code alone and your identifiers are unusual, use `--strict`, or read
+`counts.warn` from `--json`.
+
 ## `--json`
 
 `--json` replaces the human summary with one envelope on stdout. The run below is the same one as
@@ -215,7 +248,9 @@ exit code first, parse second.
 
 Gating CI is just letting the exit code through — `scguard check data.h5ad --contract contract.yaml`
 as a build step fails the job on `1` or `2`. Add `--strict` to promote every warn to a failure as
-well.
+well. One warn worth promoting deliberately: a pair whose axes cannot be read
+keeps exit 0 while three checks stand down — see [When it cannot tell which axis is
+which](#when-it-cannot-tell-which-axis-is-which).
 
 ## Contract
 
