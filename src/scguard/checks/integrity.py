@@ -27,7 +27,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -1050,8 +1050,11 @@ def _dominant_class(counts: Mapping[str, int]) -> str:
     return max(MORPHOLOGY_CLASSES, key=lambda name: (counts.get(name, 0), -MORPHOLOGY_CLASSES.index(name)))
 
 
-def _evidence_phrase(entry: Mapping[str, Any]) -> str:
-    """One axis's evidence, short enough for a one-line message."""
+def orientation_evidence_phrase(entry: Mapping[str, Any]) -> str:
+    """One axis's evidence, short enough for a one-line message.
+
+    Public because `scguard.checks.diff` renders the same evidence for each file of a pair.
+    """
     counts = entry["morphology_counts"]
     sampled = entry["n_sampled"]
     if sampled == 0:
@@ -1070,8 +1073,8 @@ def _evidence_phrase(entry: Mapping[str, Any]) -> str:
 
 def _orientation_message(reason: str, obs: Mapping[str, Any], var: Mapping[str, Any]) -> str:
     """The sentence a user acts on. A `fail` names the fix, not just the fault."""
-    obs_evidence = f"obs ({_evidence_phrase(obs)})"
-    var_evidence = f"var ({_evidence_phrase(var)})"
+    obs_evidence = f"obs ({orientation_evidence_phrase(obs)})"
+    var_evidence = f"var ({orientation_evidence_phrase(var)})"
     shape = f"shape is {obs['n_labels']} x {var['n_labels']}, which was not used as evidence"
 
     if reason == "cells_x_genes":
@@ -1114,6 +1117,42 @@ def _orientation_message(reason: str, obs: Mapping[str, Any], var: Mapping[str, 
     )
 
 
+class OrientationReading(NamedTuple):
+    """One file's orientation judgement, with the evidence it was made from.
+
+    The shared part of `integrity.orientation_plausible` and `diff.orientation_plausible`:
+    the same question asked of one file, so the same code answers it. `status` and `reason`
+    are exactly what `_ORIENTATION_TABLE` holds, and `obs`/`var` are the per-axis evidence
+    dicts a message and a `details` payload are built from.
+    """
+
+    status: Status
+    reason: str
+    obs: dict[str, Any]
+    var: dict[str, Any]
+
+
+def read_orientation(adata: Any) -> OrientationReading:
+    """Judge one file's orientation. No contract, no `CheckResult`, no printing.
+
+    Reads `obs_names`, `var_names` and both frames' column names; never `X`, so this costs the
+    same on a 2-million-cell file as on a fixture. Raises whatever the labels raise -- each
+    caller decides what an unreadable axis means for the verdict it is building, because a
+    check that returns nothing reads as green.
+
+    **Append-only, like the ids it serves.** Both commands' orientation verdicts come from this
+    one function and this one table, so they can never drift into two answers to one question.
+    """
+    obs = _axis_evidence(adata.obs_names, adata.obs.columns, axis="obs")
+    var = _axis_evidence(adata.var_names, adata.var.columns, axis="var")
+    obs, var = _resolve_provisional(obs, var)
+    if "conflict" in (obs["reading"], var["reading"]):
+        status, reason = Status.WARN, "conflicting_evidence"
+    else:
+        status, reason = _ORIENTATION_TABLE[obs["reading"], var["reading"]]
+    return OrientationReading(status, reason, obs, var)
+
+
 def check_orientation_plausible(adata: Any, contract: Contract) -> CheckResult:
     """`integrity.orientation_plausible` -- is the matrix stored cells x genes?
 
@@ -1143,8 +1182,7 @@ def check_orientation_plausible(adata: Any, contract: Contract) -> CheckResult:
         )
 
     try:
-        obs = _axis_evidence(adata.obs_names, adata.obs.columns, axis="obs")
-        var = _axis_evidence(adata.var_names, adata.var.columns, axis="var")
+        status, reason, obs, var = read_orientation(adata)
     except Exception as exc:  # one record per id, always -- a check that returns nothing reads as green
         return CheckResult(
             check_id,
@@ -1152,13 +1190,6 @@ def check_orientation_plausible(adata: Any, contract: Contract) -> CheckResult:
             f"orientation could not be read: {type(exc).__name__}: {exc}",
             {"reason": "internal_error", "error": f"{type(exc).__name__}: {exc}"},
         )
-
-    obs, var = _resolve_provisional(obs, var)
-
-    if "conflict" in (obs["reading"], var["reading"]):
-        status, reason = Status.WARN, "conflicting_evidence"
-    else:
-        status, reason = _ORIENTATION_TABLE[obs["reading"], var["reading"]]
 
     details: dict[str, Any] = {
         "reason": reason,
