@@ -129,6 +129,32 @@ _SPREAD_CONCENTRATION_MAX = 1e-3
 #: Fewer negative entries than this and the concentration ratio is noise, not a measurement --
 #: Poisson(20)'s 0.167 rests on six negatives, and five stray values in a clean log matrix give
 #: a ratio of 1.000 that means nothing. Under this count the check says so and warns.
+#:
+#: **The plan's "known limit" has a sharper edge than the plan states** (measured 2026-12-24).
+#: The plan already records this guard as "an absolute count, not a share", accepting that on a
+#: small matrix the clause degrades to a warn. Two things it does not say, both arithmetic:
+#:
+#: 1. The fail is not merely less likely on a small matrix, it is *unreachable* below 1000
+#:    negatives. Centred data puts one entry on its minimum, so the smallest ratio reachable at
+#:    all is `1 / n_negative`, and reaching `_SPREAD_CONCENTRATION_MAX` (1e-3) needs 1000. The
+#:    guard should be at least `1 / _SPREAD_CONCENTRATION_MAX` or it admits counts at which the
+#:    cut beneath it cannot fire, whatever the data looks like.
+#: 2. At exactly 100 negatives the ratio is 0.01, which is neither `<= 1e-3` nor `< 1e-2`, so the
+#:    clause returns no verdict and falls through to the comment below reading "all the negatives
+#:    on one value" -- where one of a hundred is.
+#:
+#: Measured on one `sc.pp.scale` generator declared `log_normalized`: 200x100 (10657 negatives,
+#: ratio 9.4e-05) fails, exit 1; 20x10 (107 negatives, ratio 0.0093) warns "too concentrated to
+#: call this centred data" -- of data that is centred -- exit 0; a 10x20 at exactly 100 negatives
+#: falls through and warns on row-sum CV (0.665) instead. Same generator, different size,
+#: different exit code.
+#:
+#: Left as it is on purpose. Both cut points came from a measurement sweep the plan records, and
+#: the sweep ran on matrices large enough that `1 / n_negative` was negligible -- so the 1300x gap
+#: it reports is real but measured at one size. Moving this guard without redoing the sweep on
+#: small files trades a known hedge for an unmeasured false-positive rate. The row-sum CV check
+#: catches all three cases independently, so nothing reads green; the cost today is a softer
+#: verdict and a message naming the wrong cause. Stage 5, with the user.
 _NEGATIVES_TO_JUDGE = 100
 
 #: `ln(float64 max)`, rounded down. `expm1(x * ln base)` overflows to `+Inf` past it, so a

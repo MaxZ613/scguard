@@ -280,6 +280,16 @@ on a small matrix the concentration of spread negatives is roughly `1/n` and the
 warn rather than a fail. Less evidence, less confident verdict -- the right direction, but a
 share-based guard would behave better and needs a measurement on small files that has not been made.
 
+Two details added after measuring it (2026-12-24), both arithmetic from the constants rather than
+new judgement: the fail is *unreachable* rather than merely unlikely below 1000 negatives, because
+the smallest ratio reachable is `1 / n_negative` and the cut is 1e-3; and at exactly 100 negatives
+the ratio is 0.01, which trips neither cut, so the clause returns no verdict and falls through to
+the coherent-floor branch. The row-sum CV test catches those cases independently, so nothing reads
+green -- the cost is a softer verdict and a message naming the wrong cause. The 1300x separation
+above is therefore measured at one matrix size, not a size-free property. Still accepted, still
+unchanged: re-tuning the guard means redoing the sweep on small files, which is stage 5's call with
+the user. Derivation and measurements sit at `_NEGATIVES_TO_JUDGE` in `checks/representation.py`.
+
 ## Stages
 
 | # | What | Done when |

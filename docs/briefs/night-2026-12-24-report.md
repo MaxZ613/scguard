@@ -275,3 +275,63 @@ instead, beside the `CHECK_IDS` it already imports from `checks`. The dependency
 | `scguard check` with a misspelled kind, end to end | exit 2, names the typo, suggests `raw_counts` |
 | `scguard check` with the correct spelling, same file | exit 0, `representation.raw_counts PASS` |
 | CI on `4736715` (the envelope change), 3.11 / 3.12 / 3.13 | **success** |
+
+---
+
+## Round 4 -- sharpening a limit the plan already knew about (documented, not changed)
+
+### For the user
+
+Short version: I went looking at a threshold I had noted as suspicious, found the plan had already
+written it down as a known and accepted limit, and that my version of it was a rediscovery. Two
+details were genuinely missing, so I added those and changed no behaviour.
+
+The check that spots scaled data mislabelled as log-normalised measures what share of the negative
+values sit on the matrix's lowest value. A real log transform piles all of them on one value;
+centred data spreads them out. The plan already says this test weakens on small matrices, and
+accepts that.
+
+What the plan does not say is that the failing verdict is not merely weaker on a small matrix -- it
+is impossible. Below 1000 negative values the check cannot fail, no matter how obviously centred
+the data is, because the share can never get low enough. Measured on the same generator:
+
+- 200 x 100 (10657 negatives): FAIL, "this is not a log scale at all", exit 1. Correct.
+- 20 x 10 (107 negatives): WARN, "too concentrated to call this centred data" -- of data that is
+  centred -- exit 0.
+
+I checked how much this matters before writing it up, and it is bounded: a separate test in the
+same check (row sums should be constant) catches every one of these cases independently, so none
+of them passes or reads green. What you lose is the strength of the verdict and a message that
+names the wrong cause. Real single-cell data has far more than 1000 negatives when it is centred at
+all, so this bites small files.
+
+I did not change it. The thresholds came from a measurement sweep that only ran on large matrices,
+so re-tuning one means redoing that sweep on small files -- a real piece of work with a
+false-positive trade-off in it, which is yours to weigh. It is on the stage-5 list.
+
+### What was already known, and what was not
+
+The plan's representation section ends with "**Known limit, measured and accepted**": the
+100-negative guard is an absolute count rather than a share, so on a small matrix the concentration
+of spread negatives is roughly `1/n` and the clause degrades to a warn rather than a fail. That is
+this finding, and it was written down before I looked. I am recording the two parts it omits:
+
+1. **The fail is unreachable, not just unlikely, below 1000 negatives.** The smallest ratio
+   reachable is `1 / n_negative` (one entry on the minimum), and `_SPREAD_CONCENTRATION_MAX` is
+   1e-3, so `negatives_spread` cannot fire for `100 <= n_negative <= 999` whatever the data is. By
+   the guard's own logic -- "below this the ratio is noise" -- it should be at least
+   `1 / _SPREAD_CONCENTRATION_MAX`, since under 1000 the cut beneath it is not noisy, it is dead.
+2. **A fall-through at exactly 100.** The ratio is `1/100 = 0.01`, neither `<= 1e-3` nor `< 1e-2`,
+   so the clause returns no verdict at all and reaches the branch commented "A coherent pseudocount
+   floor: all the negatives on one value" -- where one of a hundred is. Reproduced with a 10x20
+   z-scored matrix (seed 8); it warns on row-sum CV (0.665) instead, so it is harmless today, but
+   the comment is false on that path.
+
+Also worth saying for the record: the 1300x separation the plan reports between the worst
+legitimate case and the worst centred one is real, but it was measured at one matrix size. The
+statistic's value under the "spread" hypothesis scales as `1 / n_negative` while its value under
+the "coherent floor" hypothesis stays near 1, so the gap shrinks with the matrix and the published
+figure is an upper bound rather than a property of the discriminator.
+
+Recorded at the constant itself in `checks/representation.py`, where whoever changes it will be
+standing. No behaviour changed; `tests/test_representation.py` 194 passed.
