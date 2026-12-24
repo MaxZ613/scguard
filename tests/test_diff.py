@@ -960,7 +960,7 @@ def test_the_cli_exits_one_and_names_the_key_on_an_unexplained_aggregation(writt
     assert "FAIL" in out
 
 
-def test_the_cli_json_envelope_carries_the_four_records(written_pair, capsys):
+def test_the_cli_json_envelope_carries_a_record_for_every_diff_check(written_pair, capsys):
     import json
 
     values = counts()
@@ -1311,3 +1311,464 @@ def test_a_backed_file_materialises_its_layers():
             assert not view(backed.layers["counts"]).is_backed
         finally:
             backed.file.close()
+
+
+# --- conservation per group: the bug a pooled comparison cannot see ---------------------------
+
+#: Deliberately uneven. Rolling the group totals of six *equal* groups drawn from one
+#: distribution produces a file that a correct pipeline could plausibly have produced, and a
+#: fixture an honest pipeline can satisfy is not a test of a mis-assignment. Uneven sizes make
+#: each group's total unmistakably its own: 25 cells cannot sum to 13 cells' total.
+UNEVEN_GROUPS: tuple[int, ...] = (25, 13, 13, 13, 13, 13)
+N_UNEVEN_OBS = sum(UNEVEN_GROUPS)  # 90
+N_UNEVEN_VARS = 40
+
+
+def uneven_labels() -> list[str]:
+    """One group label per cell: `donor_A` 25 times, then five groups of 13."""
+    labels: list[str] = []
+    for index, size in enumerate(UNEVEN_GROUPS):
+        labels.extend([f"donor_{chr(ord('A') + index)}"] * size)
+    return labels
+
+
+def uneven_pre(values: np.ndarray, *, as_sparse: bool = True) -> anndata.AnnData:
+    """The pre file: 90 cells in six groups of uneven size, with a `counts` layer."""
+    return build(values, donors=uneven_labels(), layers={"counts": values}, as_sparse=as_sparse)
+
+
+def uneven_totals(values: np.ndarray) -> tuple[list[str], np.ndarray]:
+    """Each group's honest per-gene total, row-ordered by sorted label, as a post file is."""
+    labels = uneven_labels()
+    names = sorted(set(labels))
+    rows = np.zeros((len(names), values.shape[1]), dtype=np.float32)
+    for position, name in enumerate(names):
+        rows[position] = values[np.array([label == name for label in labels])].sum(axis=0)
+    return names, rows
+
+
+def uneven_post(rows: np.ndarray, names: Sequence[str], *, as_sparse: bool = True) -> anndata.AnnData:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*not unique.*", category=UserWarning)
+        return build(rows, obs_names=list(names), layers={"counts": rows}, as_sparse=as_sparse)
+
+
+def rolled(rows: np.ndarray) -> np.ndarray:
+    """The whole bug in one line: the right totals, each on the next group's row.
+
+    `groupby(...).sum()` returns levels sorted while `obs_names` came from `unique()`, which is
+    first-seen order; assigning one to the other rotates the rows and raises nothing.
+    """
+    return np.roll(rows, 1, axis=0)
+
+
+def test_a_permuted_pseudobulk_fails_though_every_pooled_total_is_right():
+    """The defect this stage fixed: pooled totals are identical, and the file is still wrong."""
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+    pre = uneven_pre(values)
+    contract = contract_for(AGG)
+
+    # What the pooled comparison had to work with: the two post files agree gene for gene.
+    assert np.array_equal(rows.sum(axis=0), rolled(rows).sum(axis=0))
+
+    honest = check_counts_conserved(pre, uneven_post(rows, names), contract)
+    assert honest.status is Status.PASS, honest.message
+
+    result = check_counts_conserved(pre, uneven_post(rolled(rows), names), contract)
+    assert result.status is Status.FAIL, result.message
+    entry = result.details["layers"][0]
+    assert entry["n_groups_compared"] == len(UNEVEN_GROUPS)
+    assert entry["n_groups_with_changed_sum"] == len(UNEVEN_GROUPS)
+    assert entry["n_genes_with_changed_pooled_sum"] == 0, "pooled totals agree -- that is the bug"
+    assert entry["total_ratio"] == pytest.approx(1.0)
+    assert result.message != honest.message, "the two reports were byte-identical before this fix"
+
+
+def test_the_permutation_report_names_the_groups_and_the_mis_assignment():
+    """A verdict a person can act on: which groups, and what the signature means."""
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+    result = check_counts_conserved(uneven_pre(values), uneven_post(rolled(rows), names), contract_for(AGG))
+    entry = result.details["layers"][0]
+
+    assert entry["groups_with_changed_sum"] == names[:5], "named, and capped at MAX_NAMED_VALUES"
+    assert "donor_A" in result.message
+    assert "(+1 more)" in result.message
+    assert "6 of 6 group(s)" in result.message
+    assert "wrong group label" in result.message
+    assert "summed in one order and labelled in another" in result.message
+
+
+def test_only_the_groups_that_moved_are_named():
+    """One swapped pair is two groups, not six: the count is measured, not assumed."""
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+    swapped = rows.copy()
+    swapped[[1, 2]] = swapped[[2, 1]]
+
+    result = check_counts_conserved(uneven_pre(values), uneven_post(swapped, names), contract_for(AGG))
+    entry = result.details["layers"][0]
+
+    assert result.status is Status.FAIL
+    assert entry["n_groups_with_changed_sum"] == 2
+    assert entry["groups_with_changed_sum"] == ["donor_B", "donor_C"]
+    assert entry["n_genes_with_changed_pooled_sum"] == 0
+
+
+def test_a_single_group_has_nothing_to_permute_and_still_passes():
+    """The degenerate case the per-group comparison must not break: one group, one row."""
+    values = counts(20, 50, seed=1)
+    rows = values.sum(axis=0, keepdims=True)
+    pre = build(values, donors=["donor_A"] * 20, layers={"counts": values})
+    post = build(rows, obs_names=["donor_A"], layers={"counts": rows})
+
+    result = check_counts_conserved(pre, post, contract_for(AGG))
+    assert result.status is Status.PASS, result.message
+    assert result.details["layers"][0]["n_groups_compared"] == 1
+
+
+def test_a_mean_where_a_sum_was_meant_is_still_diagnosed_per_group():
+    """The damage cases must survive the rewrite, diagnosis and all."""
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    labels, names = uneven_labels(), sorted(set(uneven_labels()))
+    means = np.zeros((len(names), N_UNEVEN_VARS), dtype=np.float32)
+    for position, name in enumerate(names):
+        means[position] = values[np.array([label == name for label in labels])].mean(axis=0)
+
+    result = check_counts_conserved(uneven_pre(values), uneven_post(means, names), contract_for(AGG))
+    entry = result.details["layers"][0]
+
+    assert result.status is Status.FAIL
+    assert entry["n_groups_with_changed_sum"] == len(UNEVEN_GROUPS)
+    assert entry["n_genes_with_changed_pooled_sum"] > 0, "a mean moves the pool as well"
+    assert "mean where a sum was meant" in result.message
+
+
+def test_a_doubled_group_is_still_diagnosed_as_a_double_count():
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+
+    result = check_counts_conserved(uneven_pre(values), uneven_post(rows * 2, names), contract_for(AGG))
+    entry = result.details["layers"][0]
+
+    assert result.status is Status.FAIL
+    assert entry["total_ratio"] == pytest.approx(2.0)
+    assert "counted 2 times" in result.message
+    assert entry["n_genes_with_changed_pooled_sum"] > 0
+
+
+def test_a_group_whose_rows_span_several_chunks_still_sums_to_one_total(monkeypatch):
+    """The accumulator's own failure mode: a group's rows arriving in more than one block.
+
+    The chunk size is a pure function of shape and dtype, so a 90 x 40 fixture is a single chunk
+    at the shipped 64 MiB target and the scatter would never be exercised across a boundary. The
+    target is lowered rather than the fixture grown to 200k genes, and the numbers are compared
+    against the single-chunk reading: chunking must not change a verdict or a total.
+    """
+    import scguard.matrix as matrix_module
+
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+    pre, honest, broken = uneven_pre(values), uneven_post(rows, names), uneven_post(rolled(rows), names)
+    one_chunk = check_counts_conserved(pre, honest, contract_for(AGG))
+    one_chunk_broken = check_counts_conserved(pre, broken, contract_for(AGG))
+
+    monkeypatch.setattr(matrix_module, "CHUNK_TARGET_BYTES", 7 * N_UNEVEN_VARS * 4)
+    assert view(pre.layers["counts"]).n_chunks > 1, "the fixture must really be chunked"
+
+    chunked = check_counts_conserved(pre, honest, contract_for(AGG))
+    chunked_broken = check_counts_conserved(pre, broken, contract_for(AGG))
+
+    assert chunked.status is Status.PASS, chunked.message
+    assert chunked_broken.status is Status.FAIL
+    assert chunked.message == one_chunk.message
+    assert chunked_broken.message == one_chunk_broken.message
+    assert chunked.details["layers"][0]["total_pre"] == one_chunk.details["layers"][0]["total_pre"]
+
+
+@pytest.mark.parametrize("as_sparse", [True, False], ids=["sparse", "dense"])
+def test_the_per_group_verdict_is_the_same_dense_backed_or_in_memory(tmp_path: Path, as_sparse: bool):
+    """Everything goes through the adapter, so every storage must give the same report."""
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+    contract = contract_for(AGG)
+
+    for label, post_values in (("honest", rows), ("rolled", rolled(rows))):
+        pre = uneven_pre(values, as_sparse=as_sparse)
+        post = uneven_post(post_values, names, as_sparse=as_sparse)
+        in_memory = check_counts_conserved(pre, post, contract)
+
+        pre_path = write(pre, tmp_path / f"pre_{label}_{as_sparse}.h5ad")
+        post_path = write(post, tmp_path / f"post_{label}_{as_sparse}.h5ad")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            backed_pre = anndata.read_h5ad(pre_path, backed="r")
+            backed_post = anndata.read_h5ad(post_path, backed="r")
+        try:
+            assert view(backed_pre.X).is_backed, "the fixture must really be backed"
+            backed = check_counts_conserved(backed_pre, backed_post, contract)
+        finally:
+            backed_pre.file.close()
+            backed_post.file.close()
+
+        assert backed.status is in_memory.status, label
+        assert backed.message == in_memory.message, label
+        assert backed.details["layers"] == in_memory.details["layers"], label
+        assert in_memory.status is (Status.PASS if label == "honest" else Status.FAIL), label
+
+
+def test_the_permutation_fails_through_the_real_cli_and_the_honest_sum_passes(tmp_path: Path, capsys):
+    """End to end, on files, at the exit codes a CI job reads."""
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+    pre = write(uneven_pre(values), tmp_path / "pre.h5ad")
+    good = write(uneven_post(rows, names), tmp_path / "good.h5ad")
+    bad = write(uneven_post(rolled(rows), names), tmp_path / "bad.h5ad")
+    contract = tmp_path / "contract.yaml"
+    contract.write_text(yaml.safe_dump({"version": 1, "diff": dict(AGG)}, sort_keys=True), encoding="utf-8")
+
+    good_code, good_out, good_err = run_cli(
+        ["diff", str(pre), str(good), "--contract", str(contract)], capsys
+    )
+    bad_code, bad_out, _ = run_cli(["diff", str(pre), str(bad), "--contract", str(contract)], capsys)
+
+    assert good_code == 0, good_err
+    assert bad_code == 1, bad_out
+    assert "donor_A" in bad_out
+    assert good_out != bad_out, "the pooled comparison printed the same report for both"
+
+
+# --- a group with two rows in post is not a verdict -------------------------------------------
+
+
+def duplicated_post(values: np.ndarray) -> tuple[anndata.AnnData, list[str]]:
+    """A post file carrying `donor_A` twice -- what a concatenated or re-run step produces."""
+    names, rows = uneven_totals(values)
+    return uneven_post(np.vstack([rows, rows[0]]), [*names, "donor_A"]), names
+
+
+def test_a_duplicated_group_row_warns_and_names_the_label():
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    post, _ = duplicated_post(values)
+
+    result = check_counts_conserved(uneven_pre(values), post, contract_for(AGG))
+
+    assert result.status is Status.WARN, result.message
+    assert result.details["reason"] == "post_group_rows_duplicated"
+    assert result.details["post_groups_repeated"] == ["donor_A"]
+    assert result.details["n_post_obs"] == 7
+    assert result.details["n_post_obs_distinct"] == 6
+    assert "donor_A" in result.message
+    assert "no conservation verdict could be measured" in result.message
+
+
+def test_a_duplicated_group_row_stops_cell_retention_from_reading_green():
+    """Retention has carried `n_post` beside `n_post_distinct` all along with nothing comparing
+    them: 6 of 6 groups "retained" while a seventh row inflates every total."""
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    post, _ = duplicated_post(values)
+
+    result = check_cell_retention(uneven_pre(values), post, contract_for(AGG))
+
+    assert result.status is Status.WARN, result.message
+    assert result.details["reason"] == "post_ids_duplicated"
+    assert result.details["post_ids_repeated"] == ["donor_A"]
+    assert result.details["n_post_distinct"] < result.details["n_post"]
+    assert "appear more than once" in result.message
+
+
+def test_distinct_post_ids_still_pass_retention_without_a_duplicate_clause():
+    values = counts(N_UNEVEN_OBS, N_UNEVEN_VARS, seed=4)
+    names, rows = uneven_totals(values)
+
+    result = check_cell_retention(uneven_pre(values), uneven_post(rows, names), contract_for(AGG))
+
+    assert result.status is Status.PASS, result.message
+    assert "more than once" not in result.message
+
+
+# --- what a person reads: codes translated, axes named ----------------------------------------
+
+
+def test_every_layer_reason_code_has_a_phrase():
+    """`reason` stays a stable code in `details`; a message must never print one raw."""
+    from scguard.checks.diff import _LAYER_REASON_PHRASE, _layer_phrase
+
+    assert set(_LAYER_REASON_PHRASE) == {
+        "layer_absent_in_pre",
+        "layer_absent_in_post",
+        "layer_unreadable",
+        "not_comparable_under_aggregation",
+        "no_shared_ids",
+        "unchanged",
+        "values_changed",
+        "conserved",
+        "counts_not_conserved",
+    }
+    assert all("_" not in phrase for phrase in _LAYER_REASON_PHRASE.values())
+    # An id this check does not yet know is spelled out, never printed as a code and never a crash.
+    assert _layer_phrase("some_later_reason") == "some later reason"
+
+
+def test_a_reason_code_never_reaches_a_layer_message():
+    values = counts(60, 40, seed=2)
+    pre = build(values, donors=uneven_labels()[:60], layers={"counts": values})
+    changed = np.log1p(values)
+    post = build(changed, donors=uneven_labels()[:60], layers={"counts": changed})
+
+    result = check_protected_layers(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.FAIL
+    assert "values_changed" not in result.message
+    assert "changed in value" in result.message
+    assert result.details["layers"][0]["reason"] == "values_changed", "the code itself is unchanged"
+
+
+def test_an_aggregation_key_found_on_the_var_axis_says_the_axes_may_be_swapped():
+    """Convention C in the wild: genes x cells puts the cell metadata in `var`, and the contract
+    then names a column that exists -- on the other axis."""
+    values = counts(20, 50, seed=3)
+    pre = build(values, layers={"counts": values})
+    pre.var["donor_id"] = pd.Series(["donor_A"] * 50, index=pre.var_names)
+    rows = values.sum(axis=0, keepdims=True)
+    post = build(rows, obs_names=["donor_A"], layers={"counts": rows})
+
+    result = check_cell_retention(pre, post, contract_for(AGG))
+    assert result.status is Status.FAIL
+    assert result.details["aggregation_column_in_var"] is True
+    assert "other way round" in result.message
+    assert "integrity.orientation_plausible" in result.message
+
+    # Absent from both axes: the plain contract complaint, with no axis guess attached to it.
+    plain = check_cell_retention(build(values, layers={"counts": values}), post, contract_for(AGG))
+    assert plain.status is Status.FAIL
+    assert plain.details["aggregation_column_in_var"] is False
+    assert "other way round" not in plain.message
+
+
+def test_the_matrices_are_walked_once_whatever_the_number_of_groups(monkeypatch):
+    """The design constraint, pinned: per-group sums must not cost a pass per group.
+
+    A loop calling the region reader once per group reads a backed file once per group, and a
+    cohort of a thousand samples would read it a thousand times. Counted at the adapter, because
+    that is the only place a matrix is read, and counted by *shape*: a walk over the whole matrix
+    is a walk over the file, while the extra walks are each over one chunk's rows for one group --
+    a piece already in memory, materialised by the slice, never read again from disk.
+    """
+    import scguard.matrix as matrix_module
+
+    walks: list[tuple[int, int]] = []
+    original = matrix_module.MatrixView.row_chunks
+
+    def counting(self: Any, *args: Any, **kwargs: Any) -> Any:
+        walks.append(tuple(int(side) for side in self.shape))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(matrix_module.MatrixView, "row_chunks", counting)
+
+    def whole_matrix_passes(n_groups: int) -> int:
+        n_cells = n_groups * 2
+        values = counts(n_cells, 20, seed=5)
+        labels = [f"donor_{index // 2}" for index in range(n_cells)]
+        names = sorted(set(labels))
+        rows = np.zeros((len(names), 20), dtype=np.float32)
+        for position, name in enumerate(names):
+            rows[position] = values[np.array([label == name for label in labels])].sum(axis=0)
+        pre = build(values, donors=labels, layers={"counts": values})
+        post = build(rows, obs_names=names, layers={"counts": rows})
+        walks.clear()
+        result = check_counts_conserved(pre, post, contract_for(AGG))
+        assert result.status is Status.PASS, result.message
+        whole = {(n_cells, 20), (n_groups, 20)}
+        return sum(1 for shape in walks if shape in whole)
+
+    few, many = whole_matrix_passes(5), whole_matrix_passes(50)
+    assert few == many == 2, (few, many)  # pre and post, once each, at both sizes
+
+
+def mixed_sizes_pre(sizes: Sequence[int], seed: int = 6) -> tuple[anndata.AnnData, list[str], np.ndarray]:
+    """A pre file with the given group sizes in order, plus its labels and values."""
+    labels: list[str] = []
+    for index, size in enumerate(sizes):
+        labels.extend([f"donor_{chr(ord('A') + index)}"] * size)
+    values = counts(len(labels), 20, seed=seed)
+    return build(values, donors=labels, layers={"counts": values}), labels, values
+
+
+def group_rows(values: np.ndarray, labels: Sequence[str], reduce: str) -> tuple[list[str], np.ndarray]:
+    names = sorted(set(labels))
+    rows = np.zeros((len(names), values.shape[1]), dtype=np.float32)
+    for position, name in enumerate(names):
+        block = values[np.array([label == name for label in labels])]
+        rows[position] = block.mean(axis=0) if reduce == "mean" else block.sum(axis=0)
+    return names, rows
+
+
+def test_a_one_cell_group_does_not_silence_the_mean_for_sum_diagnosis():
+    """A group of one cannot answer the question -- its mean is its sum -- so it must not count
+    as evidence against. Counted in the denominator it silenced the diagnosis on a real
+    mean-for-sum file, which the old average-group-size heuristic did name."""
+    pre, labels, values = mixed_sizes_pre((1, 10, 10, 10))
+    names, means = group_rows(values, labels, "mean")
+
+    result = check_counts_conserved(pre, uneven_post(means, names), contract_for(AGG))
+    entry = result.details["layers"][0]
+
+    assert result.status is Status.FAIL
+    assert entry["n_groups_compared"] == 4
+    assert entry["n_groups_sized_for_a_mean"] == 3, "the singleton is left out of both sides"
+    assert entry["n_groups_like_a_mean"] == 3
+    assert "mean where a sum was meant" in result.message
+    assert "more than one cell" in result.message
+
+
+def test_a_group_that_is_a_mean_and_one_that_is_not_is_not_called_a_mean():
+    """Strictness kept: *every* group of more than one cell must look like a mean."""
+    pre, labels, values = mixed_sizes_pre((5, 10, 10))
+    names, rows = group_rows(values, labels, "sum")
+    mixed = rows.copy()
+    mixed[0] = values[: labels.index("donor_B")].mean(axis=0)
+
+    result = check_counts_conserved(pre, uneven_post(mixed, names), contract_for(AGG))
+
+    assert result.status is Status.FAIL
+    assert result.details["layers"][0]["n_groups_like_a_mean"] == 1
+    assert "mean where a sum was meant" not in result.message
+    assert "donor_A" in result.message
+
+
+def test_the_nan_counts_are_per_group_and_no_longer_partition_the_genes():
+    """Pinned because `details` is pinnable: each count is now "NaN that way in at least one
+    group", so one gene can be in both and their sum can exceed the genes compared."""
+    pre, labels, values = mixed_sizes_pre((3, 3, 3))
+    names, rows = group_rows(values, labels, "sum")
+    broken = rows.copy()
+    broken[0, 0] = np.nan  # gene_0 NaN on one side in donor_A
+    broken[1, 0] = np.nan  # and on both sides in donor_B
+    pre_values = values.copy()
+    pre_values[labels.index("donor_B"), 0] = np.nan
+    pre = build(pre_values, donors=labels, layers={"counts": pre_values})
+
+    entry = check_counts_conserved(pre, uneven_post(broken, names), contract_for(AGG)).details["layers"][0]
+
+    assert entry["n_genes_nan_in_one"] == 1
+    assert entry["n_genes_nan_in_both"] == 1
+    assert entry["n_genes_nan_in_one"] + entry["n_genes_nan_in_both"] > 1, "not a partition"
+
+
+def test_a_duplicated_gene_id_warns_about_genes_and_not_about_rows():
+    """`_check_retention` serves both axes; the message must not call a column a row."""
+    values = counts(20, 6, seed=7)
+    pre = build(values, layers={"counts": values})
+    repeats = [0, 1, 2, 3, 4, 4]
+    with warnings.catch_warnings():  # anndata says so at construction; the file is the point
+        warnings.filterwarnings("ignore", message=".*not unique.*", category=UserWarning)
+        post = build(values[:, repeats], var_names=[f"gene_{j}" for j in repeats])
+
+    result = check_gene_retention(pre, post, contract_for(BOUNDS))
+
+    assert result.status is Status.WARN, result.message
+    assert result.details["post_ids_repeated"] == ["gene_4"]
+    assert "6 gene(s) under 5 distinct id(s)" in result.message
+    assert "row(s)" not in result.message

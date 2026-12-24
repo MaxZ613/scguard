@@ -26,12 +26,15 @@ conventions"):
   156000 *and* `count_nonzero()` all equal to pre's, and only the row sums (max difference 450.38
   on the fixture, relative 4.5e-01) and the extrema moved.
 * `diff.counts_conserved` assumes only what the contract already declared: that the step
-  aggregated pre's cells into post's groups. Summing a group's cells cannot change a gene's
-  total, whatever the groups are, so per-gene column sums must carry across -- no threshold, no
-  convention of its own. It exists because `diff.protected_layers` correctly stands down under an
-  aggregation (no cell is shared, so no pair of values exists), which leaves the aggregation
-  itself -- the step where a `.mean()` for a `.sum()`, a double count or a `nan` does its damage
-  -- judged by nothing else. docs/plan.md calls it "the strongest check in the whole tool".
+  aggregated pre's cells into post's groups. Summing a group's cells cannot change that group's
+  per-gene total, whatever the groups are, so **each group's cells must sum to that group's own
+  row** -- no threshold, no convention of its own. It exists because `diff.protected_layers`
+  correctly stands down under an aggregation (no cell is shared, so no pair of values exists),
+  which leaves the aggregation itself -- the step where a `.mean()` for a `.sum()`, a double
+  count, a `nan` or a mislabelled row does its damage -- judged by nothing else. docs/plan.md
+  calls it "the strongest check in the whole tool"; comparing *pooled* totals instead of each
+  group's own was what kept it from being that, because the pool is blind to every
+  mis-assignment, which is the whole of the `groupby`-order family of bugs.
 * `diff.density` assumes nothing about which region is comparable; it decides, and says which it
   used. Over a subset that is the intersection of retained ids, which is what keeps an HVG
   selection from reading as a 90% loss. Over an aggregation the intersection is empty -- `0 x
@@ -139,6 +142,16 @@ def _names(index: Any) -> list[str]:
     return [str(label) for label in index]
 
 
+def _frame_columns(frame: Any) -> list[str]:
+    """A `pandas.DataFrame`'s column names as strings, or `[]` for anything that has none.
+
+    Deliberately forgiving: it is asked about `pre.var` only to *explain* a failure that has
+    already been established, so a pre object without one must not turn that explanation into a
+    crash.
+    """
+    return [str(name) for name in getattr(frame, "columns", ())]
+
+
 def _layer_names(adata: Any) -> set[str]:
     """The layer names that really exist.
 
@@ -187,6 +200,14 @@ def _axes(pre: Any, post: Any) -> _Axes:
         _ordered_intersection(pre_obs, post_obs),
         _ordered_intersection(pre_var, post_var),
     )
+
+
+def _label_counts(labels: Sequence[str]) -> dict[str, int]:
+    """How many rows carry each label. The question `n_post` beside `n_post_distinct` asks."""
+    counts: dict[str, int] = {}
+    for label in labels:
+        counts[label] = counts.get(label, 0) + 1
+    return counts
 
 
 def _positions(labels: Sequence[str], wanted: Sequence[str]) -> np.ndarray:
@@ -255,17 +276,31 @@ def _obs_universe(
         extra = len(columns) - min(len(columns), MAX_NAMED_COLUMNS)
         if extra > 0:
             listed = f"{listed} (+{extra} more)"
+        # The same key on the other axis is the one cause worth naming: recommending the key the
+        # user already set helps nobody, and a file stored genes x cells puts the cell metadata in
+        # `var` (docs/plan.md, convention C -- "the quietest of the lot"). One clause, no
+        # heuristic: `integrity.orientation_plausible` under `scguard check` is where a transposed
+        # file is a verdict, and this check does not render one.
+        on_var = value in _frame_columns(getattr(pre, "var", None))
+        wrong_axis = (
+            "; it *is* a column of the pre file's `var`, so the two axes may be the other way "
+            "round -- a file stored genes x cells carries its cell metadata in `var`, and "
+            "`integrity.orientation_plausible` under `scguard check` is where that is a verdict"
+            if on_var
+            else ""
+        )
         raise _ContractProblem(
             CheckResult(
                 check_id,
                 Status.FAIL,
                 f"`diff.obs_aggregated_by` names {value!r}, which is not a column of the pre file's "
-                f"`obs` ({len(columns)} column(s): {listed or 'none'})",
+                f"`obs` ({len(columns)} column(s): {listed or 'none'}){wrong_axis}",
                 {
                     "reason": "aggregation_column_absent",
                     "aggregated_by": value,
                     "obs_columns": sorted(columns)[:MAX_NAMED_COLUMNS],
                     "n_obs_columns": len(columns),
+                    "aggregation_column_in_var": on_var,
                 },
             )
         )
@@ -424,6 +459,27 @@ def _check_retention(
             f"{noun} retention {retention:.4f} ({measured}); " + "; ".join(problems),
             details,
         )
+    repeated = sorted(label for label, rows in _label_counts(post_labels).items() if rows > 1)
+    if repeated:
+        # `n_post_distinct` is below `n_post`, and both have been in `details` all along with
+        # nothing comparing them. Retention counted *distinct* ids against a universe of distinct
+        # levels, and the file does not hold distinct ids: a post with `donor_A` twice measures
+        # 10 of 10 while its gene totals are inflated by a group's worth. Every verdict downstream
+        # reads one row per id -- `diff.counts_conserved` sums a group's cells against the *first*
+        # row carrying its label -- so this is not a rounding matter, and a check that cannot
+        # measure what it claims does not pass (docs/plan.md, "A check establishes its own
+        # precondition").
+        return CheckResult(
+            check_id,
+            Status.WARN,
+            f"{noun} retention {retention:.4f} ({measured}) is at or above `diff.{bound_key}` "
+            f"{bound:.4f}, but {len(repeated)} {noun} id(s) appear more than once in the post file "
+            f"({named_values(repeated, len(repeated))}): the post file holds {n_post_rows} "
+            f"{noun}(s) under {len(post_set)} distinct id(s), so a count of distinct ids is not a "
+            f"count of {noun}s and what each one holds was not established",
+            {**details, "reason": "post_ids_duplicated", "post_ids_repeated": repeated[:MAX_NAMED_VALUES]},
+        )
+
     return CheckResult(
         check_id,
         Status.PASS,
@@ -502,6 +558,10 @@ class _VectorAgreement(NamedTuple):
     max_relative: float
     n_nan_both: int
     n_nan_one_side: int
+    #: Which entries moved, as a boolean array as long as the two vectors. Carried so that a
+    #: caller comparing many vectors (one per group) can say which *genes* moved in at least one
+    #: of them without restating the tolerance rule, which must have exactly one definition.
+    changed: np.ndarray
 
     @property
     def agree(self) -> bool:
@@ -538,6 +598,7 @@ def _compare_vectors(left: np.ndarray, right: np.ndarray) -> _VectorAgreement:
         max_relative=float(relative[comparable].max()) if comparable.any() else 0.0,
         n_nan_both=int(np.count_nonzero(both_nan)),
         n_nan_one_side=int(np.count_nonzero(one_nan)),
+        changed=changed,
     )
 
 
@@ -604,6 +665,39 @@ def _aligned_sums(values: np.ndarray, labels: Sequence[str], order: Sequence[str
     """A region's sums put in `order`, by axis label rather than by position."""
     by_label = dict(zip(labels, values, strict=True))
     return np.array([by_label[label] for label in order], dtype=np.float64)
+
+
+#: What each per-layer `reason` code says in a sentence meant for a person.
+#:
+#: The codes are a consumer surface and stay **verbatim** in `details`; they are not prose, and
+#: joining one straight into a message gave the reader `counts counts_not_conserved`. Translating
+#: happens here, at the edge, and never by renaming a code at the source.
+#:
+#: Every code a layer entry of `_compare_layer` or `_conserved_entry` can carry is a key here, and
+#: a test holds this mapping to exactly that set, so a new code is a failing test rather than a
+#: variable name in a sentence. The fallback below still never prints a bare code -- a run must
+#: not crash on a verdict -- but it reads as the stand-in it is.
+_LAYER_REASON_PHRASE: dict[str, str] = {
+    "layer_absent_in_pre": "is not in the pre file",
+    "layer_absent_in_post": "is missing from the post file",
+    "layer_unreadable": "could not be read",
+    "not_comparable_under_aggregation": "shares no cell with post under the declared aggregation",
+    "no_shared_ids": "shares no cell with post",
+    "unchanged": "is unchanged",
+    "values_changed": "changed in value",
+    "conserved": "conserved its group totals",
+    "counts_not_conserved": "did not conserve its group totals",
+}
+
+
+def _layer_phrase(reason: str) -> str:
+    """One `reason` code as prose. An unknown code is spelled out, never printed as a code."""
+    return _LAYER_REASON_PHRASE.get(reason, reason.replace("_", " "))
+
+
+def _layer_summary(entries: Sequence[Mapping[str, Any]]) -> str:
+    """The per-layer verdicts as prose, for the part of a message a person reads."""
+    return ", ".join(f"{entry['layer']!r} {_layer_phrase(str(entry['reason']))}" for entry in entries)
 
 
 def _compare_layer(pre: Any, post: Any, name: str, axes: _Axes, *, aggregated: bool) -> dict[str, Any]:
@@ -755,7 +849,7 @@ def check_protected_layers(pre: Any, post: Any, contract: Contract) -> CheckResu
         for status in (Status.FAIL, Status.WARN, Status.SKIPPED, Status.PASS)
     }
     changed = [entry for entry in entries if entry["reason"] == "values_changed"]
-    summary = ", ".join(f"{entry['layer']} {entry['reason']}" for entry in entries)
+    summary = _layer_summary(entries)
 
     if by_status[Status.FAIL]:
         broken = len(by_status[Status.FAIL])
@@ -805,32 +899,73 @@ def check_protected_layers(pre: Any, post: Any, contract: Contract) -> CheckResu
 # ----------------------------------------------------------------------------- density
 
 
+def _select(block: Any, rows: np.ndarray | None, column_positions: np.ndarray | None) -> Any:
+    """One sub-block out of a chunk already read. `rows` is `None` for "every row of it".
+
+    A function of its own, and not a `with` block inside the generator below, because a
+    `catch_warnings` wrapped around a `yield` silences the *caller's* code too -- the mistake
+    `scguard.matrix.row_chunks` warns about in so many words.
+    """
+    with warnings.catch_warnings():
+        # Fancy-indexing a CSC block can draw scipy's efficiency warning, which is true and
+        # not the user's problem; the cost is noted in `check_density`.
+        warnings.simplefilter("ignore", sparse.SparseEfficiencyWarning)
+        if rows is not None:
+            block = block[rows]
+        if column_positions is not None:
+            block = block[:, column_positions]
+    return block
+
+
 def _region_blocks(
-    view: Any, row_positions: np.ndarray | None, column_positions: np.ndarray | None
-) -> Iterator[Any]:
-    """Each selected piece of a sub-region, as its own `MatrixView`, in ascending row order.
+    view: Any,
+    row_positions: np.ndarray | None,
+    column_positions: np.ndarray | None,
+    *,
+    row_groups: np.ndarray | None = None,
+) -> Iterator[tuple[np.ndarray, Any]]:
+    """Each selected piece of a sub-region as `(rows, piece)`, chunk by chunk.
+
+    `rows` holds the piece's rows as positions in the **original** matrix, so a caller can tell
+    what it is holding rather than only how much of it -- which is what lets a per-group
+    reduction scatter a chunk's contribution without reading the chunk again.
 
     The region is read one row chunk at a time and each selected sub-block is handed straight
     back to `matrix.view`, so a sparse block stays sparse, a backed source is read exactly as a
     whole-matrix reduction would read it, and nothing is ever densified. `row_positions` must be
     ascending; `None` on an axis means "all of it".
+
+    With `row_groups` -- an array as long as the matrix has rows, holding each row's group index
+    and `-1` for a row in no group -- every piece holds the rows of exactly **one** group, and one
+    chunk's pieces come in ascending group order. The matrix is still walked **once** whatever the
+    number of groups: the split happens inside a chunk that has already been read, never by
+    reading the chunk once per group.
     """
     for start, block in view.row_chunks():
         rows_here = int(block.shape[0])
         if rows_here == 0:
             continue
-        with warnings.catch_warnings():
-            # Fancy-indexing a CSC block can draw scipy's efficiency warning, which is true and
-            # not the user's problem; the cost is noted in `check_density`.
-            warnings.simplefilter("ignore", sparse.SparseEfficiencyWarning)
-            if row_positions is not None:
-                local = row_positions[(row_positions >= start) & (row_positions < start + rows_here)] - start
-                if local.size == 0:
-                    continue
-                block = block[local]
-            if column_positions is not None:
-                block = block[:, column_positions]
-        yield matrix.view(block, name=view.name)
+        if row_positions is None:
+            local = np.arange(rows_here, dtype=np.intp)
+        else:
+            local = row_positions[(row_positions >= start) & (row_positions < start + rows_here)] - start
+        if local.size == 0:
+            continue
+        if row_groups is None:
+            pieces = [local]
+        else:
+            groups = np.asarray(row_groups, dtype=np.intp)[local + start]
+            local, groups = local[groups >= 0], groups[groups >= 0]
+            # `np.unique` is ascending, so one chunk's pieces come out in a fixed order.
+            pieces = [local[groups == group] for group in np.unique(groups)]
+        for piece in pieces:
+            if piece.size == 0:
+                continue
+            # A piece that is the whole chunk needs no row index at all, which keeps the
+            # single-group and whole-region cases free of a copy. The values are the same either
+            # way: `piece` is ascending and distinct, so covering the chunk makes it the identity.
+            rows = None if piece.size == rows_here else piece
+            yield piece + start, matrix.view(_select(block, rows, column_positions), name=view.name)
 
 
 def _count_nonzero_region(
@@ -844,7 +979,9 @@ def _count_nonzero_region(
     """
     if row_positions is None and column_positions is None:
         return view.count_nonzero()
-    return sum(block.count_nonzero() for block in _region_blocks(view, row_positions, column_positions))
+    return sum(
+        block.count_nonzero() for _rows, block in _region_blocks(view, row_positions, column_positions)
+    )
 
 
 class _Reductions(NamedTuple):
@@ -872,6 +1009,50 @@ def _column_sums(view: Any) -> np.ndarray:
     return np.where(counts > 0, sums, 0.0)
 
 
+def _aligned_columns(sums: np.ndarray, labels: Sequence[str], order: Sequence[str]) -> np.ndarray:
+    """A `(n_groups, n_columns)` block of sums put in `order`, by column label, not by position.
+
+    `_aligned_sums` for a block of rows rather than one vector, with the same strict zip as its
+    guard: a label list that does not describe the block's columns raises here instead of
+    misaligning silently.
+    """
+    at = dict(zip(labels, range(int(sums.shape[1])), strict=True))
+    return sums[:, np.array([at[label] for label in order], dtype=np.intp)]
+
+
+def _group_column_sums(
+    view: Any,
+    row_positions: np.ndarray | None,
+    column_positions: np.ndarray | None,
+    *,
+    row_groups: np.ndarray,
+    n_groups: int,
+    n_columns: int,
+) -> np.ndarray:
+    """Per-group, per-column sums of a region: `(n_groups, n_columns)` float64, in **one pass**.
+
+    One walk of the matrix whatever the number of groups. A loop that called `_region_blocks`
+    once per group would read a backed file once per group, and a cohort of a thousand samples
+    would read it a thousand times; instead each row chunk is read by the adapter exactly as a
+    whole-matrix reduction reads it, split -- in memory, with no further reading -- into the rows
+    of each group it happens to hold, and each piece's column sums are added into that group's row
+    of the accumulator.
+
+    So a group whose rows straddle a chunk boundary gets a contribution from each chunk, which is
+    why the accumulator is float64 (CLAUDE.md: a float32 count is exact, a float32 *sum* is not)
+    and why nothing here needs a group's rows to be contiguous or sorted by group.
+
+    Each piece's sums come from `_column_sums`, which is the adapter's own reading (`mean * n`,
+    agreeing with an exact float64 reference to 2.2e-16 relative over the sweep behind
+    `VALUE_RTOL`); nothing is densified to make the arithmetic convenient. A group with no row at
+    all keeps its row of zeros, and what that means is the caller's to say.
+    """
+    sums = np.zeros((n_groups, n_columns), dtype=np.float64)
+    for rows, block in _region_blocks(view, row_positions, column_positions, row_groups=row_groups):
+        sums[int(row_groups[rows[0]])] += _column_sums(block)
+    return sums
+
+
 def _region_reductions(
     view: Any, row_positions: np.ndarray | None, column_positions: np.ndarray | None
 ) -> _Reductions:
@@ -892,7 +1073,7 @@ def _region_reductions(
     seen = False
     pieces: list[np.ndarray] = []
     columns: np.ndarray | None = None
-    for block in _region_blocks(view, row_positions, column_positions):
+    for _rows, block in _region_blocks(view, row_positions, column_positions):
         n_nonzero += block.count_nonzero()
         pair = block.extrema()
         if pair is not None:
@@ -1091,11 +1272,50 @@ def _conserved_entry(
     name: str,
     *,
     axes: _Axes,
+    groups: Sequence[str],
     pre_rows: np.ndarray,
     post_rows: np.ndarray,
+    pre_row_groups: np.ndarray,
+    post_row_groups: np.ndarray,
     shared_var: Sequence[str],
 ) -> dict[str, Any]:
-    """One layer's conservation entry: its status, why, and every number behind it."""
+    """One layer's conservation entry: its status, why, and every number behind it.
+
+    **Each group against its own post row, never the pool.** Pooling every matched cell into one
+    per-gene vector let the group labels decide which cells were *counted* and never which post
+    row they belonged *with*, so a pseudobulk carrying the right six total vectors on the wrong
+    six rows -- `groupby().sum()` returns sorted levels while `obs_names` came from `unique()`,
+    a real and common mistake -- passed byte-identically to a correct one. Measured: 90 cells, 40
+    genes, 6 donors of uneven size, totals rolled by one; the two reports did not differ by a
+    character. Per group this is strictly stronger: it catches everything the pooled comparison
+    caught, plus every mis-assignment.
+
+    Three readings, and the difference between them is the diagnosis:
+
+    * **per group** (`n_groups_with_changed_sum`): the verdict. A group whose cells do not sum to
+      its own post row is a failure whatever the pool says.
+    * **per gene** (`n_genes_with_changed_sum`): how wide the damage is -- the genes whose total
+      moved in *at least one* group, which is why a layer off by a constant factor still reports
+      every gene rather than every gene in whichever group is largest.
+    * **pooled** (`n_genes_with_changed_pooled_sum`): exactly what this check compared before,
+      kept as a measured fact. Pooled totals that agree while the groups do not is the signature
+      of a mis-assignment -- the counts arrived, under the wrong label -- and
+      `_conservation_diagnosis` names that case from these two numbers and nothing else.
+
+    Two kept keys changed meaning with the reading, which matters because `details` is pinnable:
+
+    * `max_column_sum_difference` and `max_column_sum_relative_difference` are now the worst over
+      all *(group, gene)* pairs rather than over the pooled vector, so for the same broken file
+      they report a **smaller** figure than this check used to -- a group's own discrepancy, not
+      several groups' summed. That is the figure a person can act on; the pooled one described no
+      row in either file.
+    * `n_genes_nan_in_both` and `n_genes_nan_in_one` count *distinct genes* NaN that way in **at
+      least one group**, so they no longer partition the genes: a gene NaN on both sides in one
+      group and on one side in another is counted in both, and their sum can exceed
+      `n_genes_compared`. Measured. Neither was ever documented as a partition, and the verdict
+      does not rest on them, but a consumer that bounded their sum should read them as two
+      independent "at least one group" counts now.
+    """
     entry: dict[str, Any] = {"layer": name}
     if name not in _layer_names(pre):
         entry.update(status=Status.SKIPPED, reason="layer_absent_in_pre")
@@ -1116,38 +1336,97 @@ def _conserved_entry(
     post_cols = _positions(axes.post_var, shared_var)
     whole_pre = len(pre_rows) == pre_view.shape[0] and len(pre_cols) == pre_view.shape[1]
     whole_post = len(post_rows) == post_view.shape[0] and len(post_cols) == post_view.shape[1]
-    pre_region = _region_reductions(
-        pre_view, None if whole_pre else pre_rows, None if whole_pre else pre_cols
-    )
-    post_region = _region_reductions(
-        post_view, None if whole_post else post_rows, None if whole_post else post_cols
-    )
-
     order = sorted(shared_var)
-    pre_sums = _aligned_sums(pre_region.column_sums, [axes.pre_var[i] for i in pre_cols], order)
-    post_sums = _aligned_sums(post_region.column_sums, [axes.post_var[i] for i in post_cols], order)
-    agreement = _compare_vectors(pre_sums, post_sums)
 
-    pre_total = float(np.nansum(pre_sums))
-    post_total = float(np.nansum(post_sums))
+    # One pass over each matrix, whatever the number of groups. `whole_*` keeps the region
+    # unindexed where it is the whole matrix, exactly as the pooled reading did.
+    pre_sums = _aligned_columns(
+        _group_column_sums(
+            pre_view,
+            None if whole_pre else pre_rows,
+            None if whole_pre else pre_cols,
+            row_groups=pre_row_groups,
+            n_groups=len(groups),
+            n_columns=len(pre_cols),
+        ),
+        [axes.pre_var[i] for i in pre_cols],
+        order,
+    )
+    post_sums = _aligned_columns(
+        _group_column_sums(
+            post_view,
+            None if whole_post else post_rows,
+            None if whole_post else post_cols,
+            row_groups=post_row_groups,
+            n_groups=len(groups),
+            n_columns=len(post_cols),
+        ),
+        [axes.post_var[i] for i in post_cols],
+        order,
+    )
+
+    per_group = [_compare_vectors(pre_sums[index], post_sums[index]) for index in range(len(groups))]
+    moved = [label for label, one in zip(groups, per_group, strict=True) if not one.agree]
+    changed_genes = np.zeros(len(order), dtype=bool)
+    for one in per_group:
+        changed_genes |= one.changed
+
+    # The pooled vectors the old comparison used, kept because the difference between them and
+    # the per-group reading *is* the mis-assignment signature. `sum`, not `nansum`: a NaN in a
+    # group's total makes that gene's pooled total unknown, which is what it was before.
+    pooled_pre, pooled_post = pre_sums.sum(axis=0), post_sums.sum(axis=0)
+    pooled = _compare_vectors(pooled_pre, pooled_post)
+    nan_pre, nan_post = np.isnan(pre_sums), np.isnan(post_sums)
+
+    # Does each group hold its own cells' total divided by its *own* cell count? Asked per
+    # group because the average group size answers it only when the groups are even, and a
+    # cohort of 25, 13, 13, 13, 13, 13 cells is not even: 1/15 of pre is not what any of those
+    # six groups holds, so a diagnosis keyed to the average misses the very case this check was
+    # rewritten for. Per group it is exact, and it is also stricter -- *every* group must look
+    # like a mean before the mean is named.
+    group_cells = np.bincount(pre_row_groups[pre_row_groups >= 0], minlength=len(groups))
+    pre_group_totals = np.nansum(pre_sums, axis=1)
+    post_group_totals = np.nansum(post_sums, axis=1)
+    # A group of one cell cannot answer the question at all -- its mean *is* its sum -- so it is
+    # left out of both sides of the count rather than counted as evidence against. Measured: with
+    # it in the denominator, one singleton in a cohort of 31 cells silenced the diagnosis on a
+    # genuine mean-for-sum file that the old average-size heuristic did name.
+    sized = [
+        int(cells) > 1 and before > 0 for cells, before in zip(group_cells, pre_group_totals, strict=True)
+    ]
+    like_a_mean = [
+        usable and abs((after / before) * int(cells) - 1.0) <= 0.01
+        for usable, cells, before, after in zip(
+            sized, group_cells, pre_group_totals, post_group_totals, strict=True
+        )
+    ]
+
+    pre_total = float(np.nansum(pooled_pre))
+    post_total = float(np.nansum(pooled_post))
     entry.update(
+        n_groups_compared=len(groups),
+        n_groups_with_changed_sum=len(moved),
+        groups_with_changed_sum=moved[:MAX_NAMED_VALUES],
         n_genes_compared=len(order),
-        n_genes_with_changed_sum=agreement.n_changed,
-        max_column_sum_difference=agreement.max_difference,
-        max_column_sum_relative_difference=agreement.max_relative,
-        n_genes_nan_in_both=agreement.n_nan_both,
-        n_genes_nan_in_one=agreement.n_nan_one_side,
+        n_genes_with_changed_sum=int(np.count_nonzero(changed_genes)),
+        n_genes_with_changed_pooled_sum=pooled.n_changed,
+        n_groups_like_a_mean=int(sum(like_a_mean)),
+        n_groups_sized_for_a_mean=int(sum(sized)),
+        max_column_sum_difference=max((one.max_difference for one in per_group), default=0.0),
+        max_column_sum_relative_difference=max((one.max_relative for one in per_group), default=0.0),
+        n_genes_nan_in_both=int(np.count_nonzero((nan_pre & nan_post).any(axis=0))),
+        n_genes_nan_in_one=int(np.count_nonzero((nan_pre ^ nan_post).any(axis=0))),
         total_pre=pre_total,
         total_post=post_total,
         total_ratio=(post_total / pre_total) if pre_total else None,
         value_rtol=VALUE_RTOL,
-        status=Status.PASS if agreement.agree else Status.FAIL,
-        reason="conserved" if agreement.agree else "counts_not_conserved",
+        status=Status.FAIL if moved else Status.PASS,
+        reason="counts_not_conserved" if moved else "conserved",
     )
     return entry
 
 
-def _conservation_diagnosis(entry: Mapping[str, Any], cells_per_group: float) -> str:
+def _conservation_diagnosis(entry: Mapping[str, Any]) -> str:
     """The shape of the damage, named only when the measured numbers support naming it.
 
     A guess dressed as a finding is worse than no finding, so each of these is reported as what
@@ -1158,13 +1437,25 @@ def _conservation_diagnosis(entry: Mapping[str, Any], cells_per_group: float) ->
             f"{entry['n_genes_nan_in_one']} gene(s) hold a NaN total on exactly one side, which is "
             f"what an aggregation that divided by an empty group looks like"
         )
+    if entry.get("n_groups_with_changed_sum") and not entry.get("n_genes_with_changed_pooled_sum"):
+        # The counts are all there, under the wrong label. Named before the ratio branches
+        # because this case has a ratio of exactly 1.0, where "post holds 1.000000 of pre's
+        # total" is true and says nothing.
+        return (
+            f"every gene's total over all {entry['n_groups_compared']} group(s) together is "
+            f"unchanged while {entry['n_groups_with_changed_sum']} group(s) hold the wrong total, "
+            f"so the counts reached post under the wrong group label -- which is what a pseudobulk "
+            f"whose rows were summed in one order and labelled in another looks like"
+        )
     ratio = entry.get("total_ratio")
     if not isinstance(ratio, float) or not math.isfinite(ratio) or ratio == 0.0:
         return ""
-    if cells_per_group > 1 and abs(ratio * cells_per_group - 1.0) <= 0.01:
+    sized = entry.get("n_groups_sized_for_a_mean")
+    if sized and entry.get("n_groups_like_a_mean") == sized:
         return (
-            f"post holds {ratio:.6f} of pre's total and {cells_per_group:.1f} cells went into the "
-            f"average group, so this is what a mean where a sum was meant looks like"
+            f"every one of the {sized} group(s) holding more than one cell holds its own cells' "
+            f"total divided by its own cell count (pooled, post holds {ratio:.6f} of pre's "
+            f"total), so this is what a mean where a sum was meant looks like"
         )
     nearest = round(ratio)
     if nearest >= 2 and abs(ratio - nearest) <= 0.01:
@@ -1183,11 +1474,23 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
     output is byte-identical to the correct sum's, exit code included. So are a double count and
     an aggregation that introduced a NaN.
 
-    **What it compares:** per-gene column sums of each layer named in `diff.protected_layers`,
-    over the pre cells that belong to a group post actually has, against the same genes in post.
-    Summing a group's cells cannot change a gene's total, whatever the groups are, so this needs
-    no convention of its own beyond the aggregation the contract already declared, and no
-    threshold beyond the noise floor between two readings of the same numbers (`VALUE_RTOL`).
+    **What it compares:** for each layer named in `diff.protected_layers` and each group post
+    actually has, the per-gene sums of the pre cells carrying that group's label against **that
+    group's own row** in post. Summing a group's cells cannot change that group's per-gene total,
+    whatever the groups are, so this needs no convention of its own beyond the aggregation the
+    contract already declared, and no threshold beyond the noise floor between two readings of
+    the same numbers (`VALUE_RTOL`).
+
+    Per group, not pooled: a pooled comparison lets the labels decide which cells are *counted*
+    and never which post row they belong *with*, so a pseudobulk holding the right total vectors
+    on the wrong rows passes it exactly as a correct one does (measured: two byte-identical
+    reports, exit 0 both times). The matrix is still read **once** per layer, not once per group;
+    see `_group_column_sums`.
+
+    **A group with two rows in post is not judged**, it is a `warn`. `_positions` keeps a label's
+    first occurrence, so a repeated group id would be compared against its first row while the
+    file's totals carry a group's worth more -- a verdict rendered through a number that is not
+    the group's total. `diff.cell_retention` reports the same duplication on the axis it measures.
 
     **What it deliberately does not judge:**
 
@@ -1259,11 +1562,16 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
     names = sorted({str(name) for name in layers})
     matched = sorted(set(levels) & set(axes.post_obs))
     group_labels, n_null = _row_group_labels(pre.obs[key])
-    wanted = set(matched)
-    pre_rows = np.array(
-        sorted(position for position, label in enumerate(group_labels) if label in wanted), dtype=np.intp
-    )
+    # Each pre row's group as an index into `matched`, and `-1` for a row in no matched group
+    # (an unmatched level, or a null label). This array is what makes the comparison per group:
+    # the labels now say which post row a cell belongs *with*, not merely whether it is counted.
+    group_index = {label: position for position, label in enumerate(matched)}
+    pre_row_groups = np.array([group_index.get(label, -1) for label in group_labels], dtype=np.intp)
+    pre_rows = np.flatnonzero(pre_row_groups >= 0).astype(np.intp)
     post_rows = _positions(axes.post_obs, matched)
+    post_row_groups = np.full(len(axes.post_obs), -1, dtype=np.intp)
+    for position in post_rows:
+        post_row_groups[int(position)] = group_index[axes.post_obs[int(position)]]
 
     details: dict[str, Any] = {
         "aggregated_by": key,
@@ -1275,6 +1583,8 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
         "n_cells_in_pre": int(pre.n_obs),
         "n_null_in_aggregation_column": extra.get("n_null_in_aggregation_column", n_null),
         "n_shared_var": len(axes.shared_var),
+        "n_post_obs": len(axes.post_obs),
+        "n_post_obs_distinct": len(set(axes.post_obs)),
         "shape_pre": [int(pre.n_obs), int(pre.n_vars)],
         "shape_post": [int(post.n_obs), int(post.n_vars)],
     }
@@ -1302,9 +1612,41 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
             {**details, "reason": "region_empty"},
         )
 
+    repeated = sorted(label for label, rows in _label_counts(axes.post_obs).items() if rows > 1)
+    repeated_groups = [label for label in repeated if label in group_index]
+    if repeated_groups:
+        # A group with two rows in post has no one row to compare against: `_positions` keeps a
+        # label's first occurrence, so the second row's values would never be read while the
+        # file's real gene totals carry a group's worth more than pre's. Measuring the first row
+        # alone and calling it the group's total is the green tick this package exists to
+        # prevent, so the numbers are reported and no verdict is rendered through them.
+        return CheckResult(
+            check_id,
+            Status.WARN,
+            f"{len(repeated_groups)} matched group(s) have more than one row in the post file "
+            f"({named_values(repeated_groups, len(repeated_groups))}), so a group's total is not "
+            f"one row's total and no conservation verdict could be measured: "
+            f"{len(axes.post_obs)} post row(s) carry {len(set(axes.post_obs))} distinct id(s)",
+            {
+                **details,
+                "reason": "post_group_rows_duplicated",
+                "post_groups_repeated": repeated_groups[:MAX_NAMED_VALUES],
+                "n_post_groups_repeated": len(repeated_groups),
+            },
+        )
+
     entries = [
         _conserved_entry(
-            pre, post, name, axes=axes, pre_rows=pre_rows, post_rows=post_rows, shared_var=axes.shared_var
+            pre,
+            post,
+            name,
+            axes=axes,
+            groups=matched,
+            pre_rows=pre_rows,
+            post_rows=post_rows,
+            pre_row_groups=pre_row_groups,
+            post_row_groups=post_row_groups,
+            shared_var=axes.shared_var,
         )
         for name in names
     ]
@@ -1319,7 +1661,7 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
         status: [entry["layer"] for entry in entries if entry["status"] is status]
         for status in (Status.FAIL, Status.WARN, Status.SKIPPED, Status.PASS)
     }
-    summary = ", ".join(f"{entry['layer']} {entry['reason']}" for entry in entries)
+    summary = _layer_summary(entries)
     scope = (
         f"{pre_rows.size} of {int(pre.n_obs)} pre cell(s) summed into {len(matched)} group(s) by "
         f"{key!r} over {len(axes.shared_var)} shared gene(s)"
@@ -1328,12 +1670,15 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
     if by_status[Status.FAIL]:
         broken = [entry for entry in entries if entry["status"] is Status.FAIL]
         worst = max(broken, key=lambda entry: entry["n_genes_with_changed_sum"])
-        diagnosis = _conservation_diagnosis(worst, cells_per_group)
+        diagnosis = _conservation_diagnosis(worst)
+        named_groups = named_values(worst["groups_with_changed_sum"], worst["n_groups_with_changed_sum"])
         headline = (
             f"{len(broken)} of {len(names)} protected layer(s) did not conserve counts across the "
-            f"declared aggregation ({scope}): {summary}; {worst['n_genes_with_changed_sum']} of "
-            f"{worst['n_genes_compared']} gene totals moved in {worst['layer']!r}, largest relative "
-            f"difference {worst['max_column_sum_relative_difference']:.6e}"
+            f"declared aggregation ({scope}): {summary}; in {worst['layer']!r} "
+            f"{worst['n_groups_with_changed_sum']} of {worst['n_groups_compared']} group(s) "
+            f"({named_groups}) hold a total that pre's cells do not sum to, over "
+            f"{worst['n_genes_with_changed_sum']} of {worst['n_genes_compared']} gene(s), largest "
+            f"relative difference {worst['max_column_sum_relative_difference']:.6e}"
         )
         if diagnosis:
             headline += f" -- {diagnosis}"
@@ -1361,7 +1706,8 @@ def check_counts_conserved(pre: Any, post: Any, contract: Contract) -> CheckResu
         check_id,
         Status.PASS,
         f"counts conserved in {len(names)} protected layer(s) across the declared aggregation "
-        f"({scope}): every gene total carried across to within {VALUE_RTOL:g} relative",
+        f"({scope}): each group's cells sum to its own row, gene by gene, to within "
+        f"{VALUE_RTOL:g} relative",
         details,
     )
 
