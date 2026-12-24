@@ -29,18 +29,33 @@ docs/briefs/        per-step briefs, reports and reviews
 tools/              repo tooling that is not part of the package
 ```
 
+## Environment
+
+`.venv/` (git-ignored) built from **Python 3.13.17** (`pymanager install 3.13`;
+`<python3.13>`). This PC's other Pythons do not work:
+3.15 has no `h5py` wheel and 3.9 is end-of-life. Rebuild with
+`<python3.13> -m venv .venv` then
+`.venv/Scripts/python.exe -m pip install -e ".[dev]"`.
+
+## anndata wrinkles to know (anndata 0.14.0)
+
+- **`adata.layers` iterates `X` as the key `None`.** `list(adata.layers.keys())` on a file with one real layer
+  gives `['counts', None]`. Always filter `None` out before treating keys as layer names, or you will report a
+  layer that does not exist and crash on `sorted()`.
+- **`anndata.__version__` is deprecated.** Use `importlib.metadata.version("anndata")`.
+
 ## Running the tests
 
 Targeted runs — directly:
 
 ```
-<python3.15> -m pytest tests/test_integrity.py -q
+.venv/Scripts/python.exe -m pytest tests/test_integrity.py -q
 ```
 
 Full suite — through the dashboard's test queue, so it waits for free cores (one Bash call of its own):
 
 ```
-cd "<the main checkout>" && "<the dashboard's python>" "<the dashboard's test queue>" run --cores 2 -- <python3.15> -m pytest tests -q > "<scratchpad>/pytest.log" 2>&1
+cd "<the main checkout>" && "<the dashboard's python>" "<the dashboard's test queue>" run --cores 2 -- .venv/Scripts/python.exe -m pytest tests -q > "<scratchpad>/pytest.log" 2>&1
 ```
 
 Every pytest run appends two lines to `.mc/test-runs.jsonl` (git-ignored, local only) via

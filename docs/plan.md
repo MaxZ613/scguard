@@ -105,5 +105,8 @@ check.
   not certain".
 - **Integer-likeness on float32.** Counts stored as `float32` above 2^24 are not exactly integral. Mitigation: the
   tolerance is a contract knob and the check reports the worst offender's value.
+- **`adata.layers` yields `None` for `X`** (anndata 0.14.0), so any loop over declared layers must filter it out.
+  Confirmed by hand on 2026-12-23. A test asserts the filtering, because this is exactly the silent bug scguard
+  exists to catch.
 - **`anndata` version drift** across the `.h5ad` files people actually have. Mitigation: pin a floor, open read-only,
   and test against the oldest supported version before v1 is called done.
