@@ -7,8 +7,8 @@ review, finishes or is blocked. Format: `<the dashboard's conventions doc>`, sec
 stage: 1
 step_id: stage1-core
 step: core result model, strict contract loader, severity, report, check CLI, first real check
-state: in_progress
-updated: 2026-12-23
+state: done
+updated: 2026-12-24
 ```
 
 ## Stages
@@ -20,7 +20,7 @@ See [plan.md](plan.md) for the full v1 plan.
 | 0 | Repo setup: git, `.gitignore`, dashboard files, plan | done |
 | 0b | `.venv` on Python 3.13.17, anndata 0.14.0 | done |
 | 0c | Methodology audit: plan revised, CI + ruff + licence + README added, recorder fixed | done |
-| 1 | Core: result model, strict contract loader, severity, report, `check` CLI, one real check | in progress |
+| 1 | Core: result model, strict contract loader, severity, report, `check` CLI, one real check | done |
 | 2a | `matrix.py` chunked adapter + `checks/integrity.py` | planned |
 | 2b | `checks/representation.py` | planned |
 | 3 | `checks/split.py` | planned |
