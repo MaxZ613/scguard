@@ -138,3 +138,75 @@ correct run.
   measurement.
 - Stage 5 decides the package's public API, whether `--json` should emit an envelope on exit 2, and
   the clean-venv install-and-run check.
+
+---
+
+## Round 2: stage 4 reviewed, and the conservation check found to be weaker than claimed
+
+### For the user
+
+The `diff` command is built and merged: five checks, 953 tests green on both library sets. Then the
+review found that its most important check was quietly weaker than this plan claimed, and I
+reproduced that myself before accepting it.
+
+The check is the one that watches a pseudobulk: it adds up each gene across all your cells and
+across all the summed rows, and the two totals must match exactly. It catches a mean where a sum was
+meant, a double count, a dropped group. What it did **not** catch is a pseudobulk whose rows carry
+the right totals under the wrong labels -- donor A's row holding donor F's numbers. The totals still
+add up across the whole file, so the check saw nothing wrong. I built a file with that exact bug
+(six donors, deliberately unequal sizes so the mistake really moves numbers) and the tool's report
+was character-for-character identical to the correct file's, and still said everything passed.
+
+This matters for your pipeline specifically, because that is a real and easy mistake: a grouped sum
+comes back in sorted order while the row labels come from somewhere else, and the rows silently
+shift. It is being fixed now -- each group's totals compared against its own row rather than all of
+them pooled -- which catches everything the old version caught and this as well.
+
+Two smaller things from the same review: a duplicated row in the second file slips past every diff
+check, and the diff command never establishes that your files are the right way round (it trusts
+that you ran `check` first, which nothing enforces). The first is being fixed; the second I have
+deliberately left for stage 5, because the honest fix changes a published check id and that is not a
+2am decision. Running `scguard check` on each file first covers it meanwhile.
+
+Nothing needs your approval. The two standing requests are unchanged: the stale worktree folders,
+and any new dependency.
+
+### What landed
+
+- `2a51034` + merge `592efe0` — the builder's `diff` command, 83 of its own tests.
+- `9bcab01` — the registry split. `CHECK_IDS` was both the severity surface and the set
+  `run_checks` demands have run, so a `diff.*` severity override made every `scguard check` raise
+  `CheckRegistryError`. Now `CHECK_COMMAND_IDS` (13) is what `check` produces and holds itself to,
+  and `CHECK_IDS` (18) is every id in the tool and stays the severity surface. Verified both ways:
+  one contract pinning all five diff ids softens a diff failure to exit 0, and the same contract
+  drives `scguard check` without error.
+- `9bcab01` also — `render_human` gained a `verb`. It was hardcoded to `check`, so every `diff` run
+  announced itself as `scguard check`. A header that misdescribes what was measured is this tool's
+  own bug in miniature.
+- `fa74640` — the JSON envelope now carries `command`, required rather than defaulted, and
+  `SCHEMA_VERSION` goes to 2. Confirmed end to end: a real `diff --json` run stamps `"diff"`.
+
+### Gates run
+
+| Gate | Result |
+|---|---|
+| `tests/test_diff.py` in the worktree | 83 passed |
+| Full suite on the merged tree (`592efe0`) | **953 passed**, 0 failed, exit 0, 78.2 s |
+| Full suite, pinned library leg (pandas 2.3.3 / anndata 0.12.19 / scipy 1.17.1) | **953 passed**, 0 failed, exit 0, clean tree |
+| Four touched files after the envelope change | 257 passed, 0 failed, exit 0 |
+| ruff check / format | clean |
+| `diff` end to end: correct sum / mean-for-sum / overwritten `counts` | exit 0 / exit 1 / exit 1, each with the right diagnosis |
+
+### The finding, and how it was established
+
+A fresh reviewer found it by reading `check_counts_conserved`: the group labels only filter which
+cells enter one flat region, and never pair a pre cell with its post row. I did not take that on
+trust. I wrote a fixture from scratch -- 90 cells, 40 genes, 6 donors, group sizes 25/13/13/13/13/13
+so that a permutation moves real mass rather than swapping equals -- built a correct per-donor sum
+and one with its six rows rolled by one, and ran both through the shipped CLI. Identical reports,
+exit 0 both times. Per-donor totals genuinely differ; pooled gene totals are identical, which is
+precisely the gap.
+
+Recorded in `docs/plan.md` under "What stage 4 settled", including the correction to the
+design-time claim that conservation catches a wrong `groupby` key: it catches a key that changes
+*which cells are counted* and is blind to one that changes *which group a cell lands in*.
