@@ -249,6 +249,30 @@ nothing (verified: stored 2, actually non-zero 1).
 `diff` takes `--contract` too, reading the `diff:` section, so its bounds are written down with
 everything else rather than passed as flags.
 
+**But "over the intersection of retained ids" is only right for a subset** (measured 2026-12-24,
+while briefing stage 4). Against a pseudobulk post -- which is what the pipeline this tool is built
+against actually produces -- the intersection is empty, `0 x 2000`, and the division raises
+`ZeroDivisionError`. The same pair measures cell retention `0.0000` against a `0.5` floor, so a
+correct, deliberate aggregation reads as the loss of every cell. The denominator was wrong, not the
+threshold: matched against the levels of `obs_aggregated_by`, the same pair measures `1.0000`. And
+density *rises* under aggregation, `0.2600` to `0.9998`, because summing 30 cells per donor fills
+zeros in -- so `max_density_drop`, a one-sided bound, is blind to a near-total change in the
+matrix's character. Under aggregation `diff` compares each file over its own shape, and treats a
+rise past the same magnitude as a `warn`: expected of a sum, suspicious of anything else.
+
+**A protected layer overwritten in place is invisible to every cheap property.** `layers["counts"]`
+overwritten with `log1p` -- the realistic accident, and one of the four bugs in this tool's
+statement of purpose -- leaves shape `(300, 2000)`, dtype `float32` and non-zero count `156000` all
+equal to pre's. A check comparing those three reports the layer intact after it has been destroyed.
+Only a comparison of values sees it, and it must be one the chunked adapter can do on a backed file:
+`row_sums()` differed by up to `5106.34` and agreed to `0.000000` on an untouched copy.
+
+Retention is one-directional by construction, so a post of nine real donors plus one row from
+nowhere measures `0.9000` and passes; the count of post ids absent from the universe is a separate
+fact the record carries. The honest passing case is measured too, so the checks are not merely
+strict: a 200-of-300 QC filter gives retention `0.6667`, gene retention `1.0000` and a density drop
+of `0.0005`, and passes the defaults.
+
 ## Out of scope for v1
 
 Portal/ontology curation schemas; biological correctness; plots and HTML reports; a plugin
