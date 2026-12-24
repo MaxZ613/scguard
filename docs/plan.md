@@ -97,6 +97,13 @@ which anndata already pulls in transitively but which scguard does not declare, 
 dependency is the user's call, not a builder's. **Stage 2a measures the open cost first** (a
 fixture with a `obsp` neighbour graph, timed and peak-RSS'd against the same file without one) and
 only then asks, with a number attached. Nothing before then may assume backed mode bounds memory.
+
+**Measured** (stage 2a, two 20000 x 2000 sparse files, each in a fresh child process): the plain
+file opens in 0.016 s for 8.2 MiB resident against 16.4 MiB of matrix on disk; the same file
+carrying an `obsp` neighbour graph (300k nnz) and an `obsm` PCA costs 15.5 MiB. So backed mode
+does bound `X`, and the annotations beside it cost what they cost. At this size `h5py` would buy
+about 7 MiB, which is not worth a declared dependency -- the question stays open for a file whose
+`obsp` is genuinely large, and reopens with a number when one turns up.
 Backed open also cannot read every legal `.h5ad`: one written with `X=None`, carrying its data in
 `layers`, raises on the missing `X` dataset, so the CLI falls back to a plain read rather than
 calling a valid file unreadable.
@@ -352,6 +359,22 @@ Two new check ids, both stage 2a or 3:
 
 - `integrity.orientation_plausible`
 - `split.column_dtype_usable`
+
+### A measurement taken in the wrong environment is the same bug (stage 2a, 2026-12-24)
+
+Stage 2a's builder reported a blocker: CI's Python 3.11 leg could not read a backed sparse matrix
+at all, so the project had to drop 3.11 or pin scipy. It had measured it in a clean venv, and the
+`AttributeError` was real. It was also irrelevant. That venv resolved anndata 0.12.2 with scipy
+1.18.1; CI's 3.11 leg installs anndata 0.12.19 with scipy 1.17.1 and pandas 2.3.3, because scipy
+1.18 publishes no 3.11 wheel at all. The broken pair is unreachable on 3.11. The module's 135
+tests pass against the triple CI actually installs. A second reported breakage -- that pandas 3
+cannot write an `.h5ad` on 3.11 -- was unreachable for the same reason: 3.11 resolves pandas 2.3.3.
+
+Nothing was wrong with the measurement. The environment it was taken in was not the environment in
+question, so a correct number answered a question nobody had asked. That is this package's own bug
+class turned on its own tooling, and it is why `scguard` reports the convention it assumed
+alongside every verdict. The standing rule it earns: **a claim about CI is checked against what CI
+resolved**, read from the run log, before anything is pinned or dropped on the strength of it.
 
 ## Threshold calibration status
 

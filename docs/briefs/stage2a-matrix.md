@@ -90,8 +90,11 @@ Rules that are not negotiable, because each one is a way this module can be quie
    `count_nonzero()` returns `0`.
 5. **Chunking never changes a per-row answer.** `row_sums()` must be bit-identical for chunk sizes
    1, 7 and "the whole matrix", because a row's sum never spans a chunk. `column_moments()`
-   accumulates across chunks, so it only has to agree to a relative `1e-10`; say in a docstring
-   which of the two it is and why.
+   accumulates across chunks, so it only has to agree to a relative `1e-10` *for
+   well-conditioned columns*, degrading as `(mean/sd) * 2^-52` -- a column near `1e8` with a
+   spread of `1e-3` agrees only to `1.9e-06`, and that is float64's limit, not an implementation
+   defect (a whole-matrix two-pass computation is no better). Say in a docstring which of the two
+   it is, what the real bound is, and why. *(Amended after measurement, 2026-12-24.)*
 6. **The default chunk size is deterministic** and depends only on `shape` and `dtype` — never on
    free memory, wall clock or environment. Target roughly 64 MiB per dense-equivalent chunk, floor
    of 1 row, and document the formula.
@@ -160,8 +163,8 @@ parameter, rather than writing four near-copies.
 4. `row_sums` is bit-identical across those three chunk sizes.
 5. `row_sums` of an integer-valued float32 matrix large enough to exceed float32 precision in the
    sum is exact in float64 (construct one deliberately; this is rule 2's regression test).
-6. `column_moments` agrees across chunk sizes to a relative 1e-10, and its `mean` matches
-   `numpy`'s on the dense equivalent.
+6. `column_moments` agrees across chunk sizes to a relative 1e-10 on well-conditioned columns
+   (see rule 5 for the real bound), and its `mean` matches `numpy`'s on the dense equivalent.
 7. A sparse matrix with all-positive stored values and at least one implicit zero has `min() == 0.0`.
 8. A sparse matrix with all-negative stored values and at least one implicit zero has `max() == 0.0`.
 9. A sparse matrix with no implicit zeros reports the true stored min and max.
