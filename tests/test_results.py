@@ -201,7 +201,9 @@ def test_by_id_is_a_stable_sort_on_the_id():
 
 
 def test_registry_ids_match_the_checks_that_exist():
-    assert CHECK_IDS == (OBS, VAR)
+    # Append-only: the two ids stage 1 shipped keep their place at the front for good, because
+    # users pin `severity:` entries and CI filters to them.
+    assert CHECK_IDS[:2] == (OBS, VAR)
     assert len(DEFAULT_CHECKS) == len(CHECK_IDS)
 
 
@@ -232,10 +234,13 @@ def test_all_four_statuses_are_reachable_from_real_checks(build_adata):
         }
     )
     measured = run_checks(duplicated, contract)
-    assert {str(item.status) for item in measured} == {"fail", "pass"}
+    # The contract declares the two index keys only, so the four checks that read the matrix and
+    # the declared columns skip -- except `shape_nonempty`, which has no key of its own.
+    assert {str(item.status) for item in measured} == {"fail", "pass", "skipped"}
 
     resolved = apply_policy(measured, contract.severity)
-    assert {str(item.status) for item in resolved} == {"fail", "skipped"}
+    assert {str(item.status) for item in resolved} == {"fail", "pass", "skipped"}
+    assert str(next(item.status for item in resolved if item.id == VAR)) == "skipped"
 
     demoted = apply_policy(measured, {"integrity.obs_index_unique": "warn"})
     assert any(item.status is Status.WARN for item in demoted)

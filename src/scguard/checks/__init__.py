@@ -20,12 +20,20 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 CHECK_IDS: tuple[str, ...] = (
     "integrity.obs_index_unique",
     "integrity.var_index_unique",
+    "integrity.shape_nonempty",
+    "integrity.no_nonfinite",
+    "integrity.obs_columns_declared",
+    "integrity.var_columns_declared",
 )
 
 #: The checks `scguard check` runs. Order here is irrelevant: output is sorted by id.
 DEFAULT_CHECKS: tuple[Callable[[Any, Contract], CheckResult], ...] = (
     integrity.check_obs_index_unique,
     integrity.check_var_index_unique,
+    integrity.check_shape_nonempty,
+    integrity.check_no_nonfinite,
+    integrity.check_obs_columns_declared,
+    integrity.check_var_columns_declared,
 )
 
 
