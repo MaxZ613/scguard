@@ -132,8 +132,13 @@ Required behaviours:
 3. `raw_counts` fails on negative values.
 4. `max_fractional_entries` is honoured at its boundary, inclusive.
 5. `log_normalized` passes on `log1p(CP10K)`.
-6. `log_normalized` warns -- not fails, not passes -- on raw counts declared as log-normalised, and
-   the message names gene subsetting as a possible innocent cause.
+6. `log_normalized` never *passes* on raw counts declared as log-normalised. Which way it reports
+   depends on how far the values sit from any log scale -- measured in stage 2b, 2026-12-24, and
+   this requirement amended to match. A maximum over `value_max` cannot be a log value under any
+   base or pseudocount, so it is a confident `fail` naming the measured maximum; a maximum inside
+   the plausible log range is genuinely ambiguous, so it warns and names gene subsetting as a
+   possible innocent cause. The plan's 7.00-max fixture is the ambiguous case and warns; a
+   realistic counts matrix (max 82 in the planner's probe) fails.
 7. Base inference recovers e for `log1p(CP10K)` and 2 for `log2(CPM + 1)`, and the record says which.
 8. The inferred target comes back as roughly 1e4 and 1e6 respectively.
 9. A pseudocount of 0.5 does not change the verdict (CV unmoved).
