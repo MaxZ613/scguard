@@ -57,10 +57,21 @@ noise there". Any check's default status can be overridden:
 
 ```yaml
 severity:
-  representation.x_kind: fail        # default fail
   integrity.var_index_unique: warn   # we know about the duplicates, don't block the pipeline
 ```
 Only `fail`/`warn`/`skip` are accepted, and only for ids that exist (a typo is an error, per above).
+
+**An id that does not exist yet is also an error** -- decided in stage 1, after the loader was
+built strictly and this very snippet (which pinned `representation.x_kind`, a stage 2b id) stopped
+loading. The alternative was pre-registering every planned id as "known, not yet implemented", so
+that a contract written today keeps loading as stages land. Rejected: ids are append-only, which
+is a promise about names we have *earned*, and stages 2-4 may still change what those checks
+measure. Carving an exception into the one key whose job is to **silence** checks is backwards --
+`severity: {representatoin.x_kind: skip}` must never be the reason a check went quiet. So an
+example in this document names only ids that exist at the stage it describes, and a user extends
+`severity:` as stages land. (Contract *sections*, unlike ids, are all known from day one: the
+loader accepts all four, so the body of a contract is written once. Only `severity:` tracks what
+is implemented.)
 
 **Exit codes.** `0` all checks pass or warn; `1` at least one `fail`; `2` scguard could not run
 (unreadable file, invalid contract). `--strict` promotes every `warn` to `fail`.
@@ -76,6 +87,19 @@ yields row chunks and offers `min`, `max`, `nonfinite_count`, `count_nonzero`, `
 `_CSRDataset`, `.data`, `.nnz`, `.min()`, `.sum()` and `.getnnz()` are all absent; only `.shape`
 and `.dtype` survive), so every check must go through this adapter or it will work in memory and
 break on the first large file. It lands in stage 2a, before any check needs it.
+
+**What `backed="r"` does and does not buy** (found in stage 1, decided for stage 2a). Opening
+backed keeps `X` on disk, but anndata still materialises `layers`, `obsm`, `obsp` and `varm` at
+open time. A real multi-GB file with a neighbour graph is therefore largely read into memory even
+for a stage that only wants `obs_names` and `var_names` -- the `X`-shaped part of the saving is
+real, the rest is not. The obvious fix is to read `obs`/`var` straight out of HDF5 with `h5py`,
+which anndata already pulls in transitively but which scguard does not declare, and a new declared
+dependency is the user's call, not a builder's. **Stage 2a measures the open cost first** (a
+fixture with a `obsp` neighbour graph, timed and peak-RSS'd against the same file without one) and
+only then asks, with a number attached. Nothing before then may assume backed mode bounds memory.
+Backed open also cannot read every legal `.h5ad`: one written with `X=None`, carrying its data in
+`layers`, raises on the missing `X` dataset, so the CLI falls back to a plain read rather than
+calling a valid file unreadable.
 
 ## The contract
 
