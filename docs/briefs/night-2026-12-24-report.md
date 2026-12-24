@@ -488,3 +488,64 @@ it and left the fixture script (`<scratchpad>/make_readme_fixtures.py`) with a f
 re-paste recipe. **Re-pasting those two blocks is a required step of that merge, not a tidy-up** --
 a README example that disagrees with the tool is the same defect class as a check that passes
 without looking.
+
+## Round 8 -- `diff` establishes its own orientation, and the dichotomy that was blocking it dissolves (merged `f2afc6e`, `c3b6d7c`)
+
+Stage 4 left this deferred with the honest options written down: a new check id, or silently
+changing what the existing four checks mean. Round 8 found the choice was never between them.
+
+**The hole, measured here rather than taken on report.** The planner built a fresh transposed pair
+(both files genes-by-cells, which anndata writes without complaint) and ran the pre-change and
+post-change CLIs over the same files:
+
+```
+OLD, transposed:  PASS diff.cell_retention  cell retention 1.0000 (2000 of 2000)   exit 0
+NEW, transposed:  FAIL diff.orientation_plausible  neither file reads as stored cells x genes ...  exit 1
+```
+
+Exit 0 on a step that had dropped two thirds of the cells. On the upright pair all five original
+verdicts are byte-identical between the two versions, so the change adds a verdict and alters none
+-- checked directly, because "it only adds a check" is the kind of claim that is easy to assert and
+cheap to verify.
+
+**Then the planner's own probe output showed the rest of the problem.** On that transposed pair,
+`PASS diff.cell_retention 1.0000` prints one line above the FAIL explaining that the number
+describes the gene axis. A CI job filtering on `diff.cell_retention` -- which the severity surface
+exists to permit -- still reads the pair as green. The tool was making exactly the confident wrong
+claim it exists to catch, immediately above its own warning about it.
+
+**plan.md already held the answer, in a rule written for a different cause** (plan.md:425-431, the
+duplicate-id case): *an axis whose ids are not unique gets a `warn` ... because a check that cannot
+measure what it claims does not pass.* That shipped as a `warn` on the **existing** check with no
+new id. So the dichotomy was false and both halves are right: the new id reports the fault, and the
+unentitled passes become warns that keep their ids and their numbers. Converting an unentitled
+`pass` into a `warn` that keeps its number does not change what a `fail` means.
+
+**Only three ids are affected, and that was measured, not assumed.** From the same A/B output:
+`diff.density` reads `0.3315 -> 0.3315` either way and `diff.protected_layers` is unchanged, so
+those two are genuinely transpose-invariant and their greens on a transposed pair are *true*.
+Warning them would be its own false claim. `cell_retention`, `gene_retention` and
+`counts_conserved` are the axis-dependent three. Briefed as stage 5c and building.
+
+**The lift, reviewed line by line.** The reading moved into one `read_orientation` shared by both
+commands, so they cannot drift into two answers to one question. The moved code is identical; the
+one behavioural difference is that the table lookup now sits inside the error guard, turning a
+would-be crash into a recorded `internal_error` -- the safer direction. `tests/test_integrity.py`
+is purely additive (42 insertions, 0 deletions), which is the evidence that
+`integrity.orientation_plausible`'s own verdicts did not move.
+
+**A finding of the builder's, verified before being written down.** A test had booby-trapped
+`adata._X` to prove the check reads no matrix. anndata 0.14 has no `_X` attribute: `hasattr` is
+`False` and assigning junk to it leaves `adata.X` returning the real array, so the test passed
+without ever arming. Confirmed at the interpreter and added to CLAUDE.md's wrinkle list.
+
+**The README cost of a sixth id, paid honestly.** Both diff blocks print one line per registered
+check and end with a tally, so three tallies and every row's column width changed. Re-pasted from
+fresh runs -- including the new check's ~400-character pass line, which is real output and reads
+badly on the front page. It was left exactly as printed; shortening it is in 5c's brief, because a
+hand-trimmed example would be the same kind of confident false claim the tool exists to catch. A
+pass has nothing to act on, so that evidence belongs in `details`, which `--json` already carries.
+
+**Numbers.** Full suite on the merged result **999 passed, 0 failed, exit 0**; the pinned-library
+leg (3.11's resolved set) **999 passed, exit 0**; `ruff check` and `ruff format --check` clean on
+53 files; CI green on `c3b6d7c`.
