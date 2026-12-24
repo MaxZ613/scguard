@@ -52,6 +52,26 @@ nothing silently sat out".
 hand-written YAML; `log_normalised_max` next to `log_normalized_max` would otherwise read as
 all-green, and the user would never know a check was off.
 
+**And so is an unknown *value*, where the value selects a check** (2026-12-24). `representation.X`
+and each `representation.layers.<name>` name a kind, and that name is not a parameter the check is
+tuned by -- it decides which of the three representation checks looks at the matrix at all. So
+`X: raw_count` did not mis-tune anything: it declared no kind, all three checks skipped, and the
+matrix went unjudged behind `0 failed, 0 warned, 0 passed, 13 skipped` and exit 0. The only trace
+was the footer saying a skip is not a pass. Measured before and after, same file and contract:
+exit 0 with the matrix unexamined, now exit 2 naming the typo and suggesting `raw_counts`. The
+loader is the right place for it, for exactly the reason the paragraph above gives for keys.
+
+A column's `kind:` under `integrity.obs_columns` is deliberately left alone. That one is a true
+leaf: the check still examines the column and fails loudly with `unknown_kind` (exit 1), so it
+cannot be mistaken for a pass, and promoting it to exit 2 would change what the exit codes mean
+rather than close a silent failure. Worth putting to the user at stage 5, not worth deciding here.
+
+This also settles, in the other direction, the stage-2b suggestion to move `KINDS` into
+`contract.py`: the loader imports the tuple from `checks.representation` instead, next to the
+`CHECK_IDS` it already imports from `checks`. Moving the tuple the other way would have made
+`representation.py` import the contract module at runtime, which it currently avoids on purpose
+(`Contract` is a `TYPE_CHECKING`-only import there). The dependency stays one-way.
+
 **Severity is per check id.** Thresholds alone cannot express "a constant gene is fatal here, and
 noise there". Any check's default status can be overridden:
 

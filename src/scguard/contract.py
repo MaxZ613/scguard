@@ -20,6 +20,7 @@ from typing import Any
 import yaml
 
 from scguard.checks import CHECK_IDS
+from scguard.checks.representation import KINDS as REPRESENTATION_KINDS
 from scguard.results import SEVERITIES
 
 SUPPORTED_VERSION = 1
@@ -98,6 +99,26 @@ class _Severity:
     __slots__ = ()
 
 
+@dataclasses.dataclass(frozen=True)
+class _Vocabulary:
+    """A leaf whose value must be one of a fixed set of words.
+
+    For `representation:`, the declared kind is not a parameter of the check -- it *selects*
+    which check looks at the matrix at all. So a typo does not mis-tune anything; it declares
+    no kind, all three checks skip, and the matrix goes unjudged while the run exits 0. The
+    representation module says so in its skip message and asks the loader to reject it, which
+    is what this does: a contract naming a kind scguard does not know is a broken contract,
+    the same as one naming a key scguard does not know.
+
+    Deliberately not applied to a column's `kind:`. That one is a genuine leaf -- the check
+    still examines the column and fails loudly with `unknown_kind` -- so a typo there is
+    already impossible to mistake for a pass, and promoting it from exit 1 to exit 2 is a
+    change to what the exit codes mean rather than a fix to a silent failure.
+    """
+
+    options: tuple[str, ...]
+
+
 _COLUMN_SPEC = _Section(
     {
         "kind": _LEAF,
@@ -125,8 +146,8 @@ _SCHEMA = _Section(
         ),
         "representation": _Section(
             {
-                "X": _LEAF,
-                "layers": _FreeSection(_LEAF),
+                "X": _Vocabulary(REPRESENTATION_KINDS),
+                "layers": _FreeSection(_Vocabulary(REPRESENTATION_KINDS)),
                 "raw_counts": _Section({"max_fractional_entries": _LEAF}),
                 "log_normalized": _Section(
                     {
@@ -238,6 +259,13 @@ def _validate(node: Any, value: Any, path: str) -> None:
         if not isinstance(value, bool):
             raise ContractError(
                 f"expected true or false at {path}, got {value!r}",
+                path=path,
+            )
+    elif isinstance(node, _Vocabulary):
+        if value is not None and value not in node.options:
+            raise ContractError(
+                f"unknown kind {value!r} at {path}{_suggest(str(value), node.options)}; "
+                f"expected one of {', '.join(node.options)}",
                 path=path,
             )
     elif isinstance(node, _Severity):

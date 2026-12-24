@@ -18,6 +18,7 @@ no `.h5ad` is committed. Fixture hazard, per CLAUDE.md: always pass `index=` whe
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import itertools
 import math
@@ -34,7 +35,7 @@ import scipy.sparse as sparse
 
 from scguard import matrix
 from scguard.checks import representation
-from scguard.contract import parse_contract
+from scguard.contract import ContractError, parse_contract
 from scguard.results import Status
 
 SOURCE_KINDS = ("dense_memory", "sparse_memory", "dense_backed", "sparse_backed")
@@ -709,10 +710,30 @@ def test_a_kind_no_target_declares_skips(open_adata, check):
     assert result.details["reason"] == "key_absent"
 
 
-def test_an_unrecognised_kind_is_named_in_the_skip(open_adata):
-    """`X: raw_count` declares no kind at all, so all three checks skip and the matrix goes
-    unjudged. The loader should reject it; until it does, the skip at least says so."""
-    result = representation.check_raw_counts(open_adata(raw_counts()), contract_for(X="raw_count"))
+def test_the_loader_rejects_an_unrecognised_kind():
+    """`X: raw_count` would declare no kind at all: all three checks skip and the matrix goes
+    unjudged at exit 0. A declared kind selects the check rather than tuning it, so a typo is a
+    broken contract, not a mis-tuned one, and the loader says so before anything is measured."""
+    with pytest.raises(ContractError) as raised:
+        contract_for(X="raw_count")
+    assert "unknown kind 'raw_count'" in str(raised.value)
+    assert "did you mean 'raw_counts'?" in str(raised.value)
+
+    with pytest.raises(ContractError):
+        contract_for(layers={"counts": "raw_count"})
+
+
+def test_an_unrecognised_kind_is_still_named_in_the_skip(open_adata):
+    """The loader is the guard; this is the backstop behind it.
+
+    Reached by building a `Contract` around `parse_contract`, which is the only way a bad kind
+    can now exist. Kept rather than deleted because the check must not read green if a future
+    constructor forgets the guard -- and tested, because a backstop nobody exercises is a
+    guarantee nobody has.
+    """
+    honest = contract_for(X="raw_counts")
+    smuggled = dataclasses.replace(honest, data={**honest.data, "representation": {"X": "raw_count"}})
+    result = representation.check_raw_counts(open_adata(raw_counts()), smuggled)
     assert result.status is Status.SKIPPED
     assert "unrecognised kind" in result.message
     assert "'raw_count'" in result.message
