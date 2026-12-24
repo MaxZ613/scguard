@@ -74,6 +74,24 @@ def is_label_value(value: Any) -> bool:
     return isinstance(value, str) or is_boolean_value(value) or is_integral(value)
 
 
+# Text that stands in for "no value": what `str()` leaves behind when a column held nulls, and
+# what a hand-edited or spreadsheet-exported column holds where a cell was left blank. Compared
+# after stripping and lowercasing, so `" NaN "` and `"N/A"` are both in.
+PLACEHOLDER_TEXT = frozenset({"", "nan", "none", "na", "n/a", "null"})
+
+
+def is_placeholder_value(value: Any) -> bool:
+    """Is this value text that stands in for a missing value rather than naming anything?
+
+    True for a string that is empty, whitespace-only, or one of `PLACEHOLDER_TEXT`, case and
+    surrounding space ignored. A real null is not this: it is already absent, and a caller that
+    treats the two the same loses the distinction between a value that was never written and one
+    that was written as text. Non-strings are never placeholders -- `float("nan")` is a number
+    whose nullness pandas already reports.
+    """
+    return isinstance(value, str) and value.strip().lower() in PLACEHOLDER_TEXT
+
+
 def is_text_value(value: Any) -> bool:
     """Is the value itself a string?"""
     return isinstance(value, str)
