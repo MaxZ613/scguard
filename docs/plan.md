@@ -372,7 +372,11 @@ levels.** `min_groups_per_stratum` and every `values:` check observe the column,
 returns 400 of 400 — every row is train, because a non-empty string is truthy, including
 `"False"`. A `require_partition` check built on that coercion passes on a split that does not
 partition anything. Floats `1.0`/`0.0` coerce correctly, so only the text case is dangerous.
-`split.column_dtype_usable` fails on it by name before any partition arithmetic runs.
+`split.partition` fails on it by name before any partition arithmetic runs. (Written here as a
+check id of its own, `split.column_dtype_usable`, until stage 3 built it: the work lives inside
+`split.partition`, which reads every declared column before it counts anything, so a separate id
+would have been a published id that never fires. Ids are append-only once released; this one
+never was.)
 
 **F is loud enough to leave.** The shapes differ visibly (400x200 against 400x600), so it is a
 `warn` noting that `.raw` holds a different gene set, not a check with teeth.
@@ -388,10 +392,13 @@ check did not run; here, it ran against an assumption it never checked. Both pro
 that means nothing. Every check added from here states, in its docstring, the convention it
 assumes and how it establishes it.
 
-Two new check ids, both stage 2a or 3:
+One new check id, stage 2a:
 
 - `integrity.orientation_plausible`
-- `split.column_dtype_usable`
+
+The convention-E refusal this section argued for does not get an id of its own; `split.partition`
+carries it, and stage 3 confirmed that reading the columns and counting the partition cannot be
+separated without one of them assuming the other already ran.
 
 ### A measurement taken in the wrong environment is the same bug (stage 2a, 2026-12-23)
 
