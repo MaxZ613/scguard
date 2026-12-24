@@ -22,6 +22,24 @@ import pytest
 import yaml
 
 
+def summary_line(*, failed: int = 0, warned: int = 0, passed: int = 0) -> str:
+    """The reporter's tally line, with `skipped` derived from the registry rather than written.
+
+    Every check not named in the call has no key in the contract under test, so it skips. Saying
+    it that way means registering a new check touches these tests only when it changes a *verdict*,
+    which is the thing worth being told about. Thirteen hand-written tallies broke the moment stage
+    2a registered four checks; patching the numbers by hand would have made them pass again without
+    anyone seeing which had changed for the wrong reason.
+    """
+    from scguard.checks import CHECK_IDS
+
+    accounted = failed + warned + passed
+    assert accounted <= len(CHECK_IDS), (
+        f"{accounted} verdicts asked for, but only {len(CHECK_IDS)} checks are registered"
+    )
+    return f"{failed} failed, {warned} warned, {passed} passed, {len(CHECK_IDS) - accounted} skipped"
+
+
 def make_adata(
     *,
     obs_names: Sequence[str] | None = None,
