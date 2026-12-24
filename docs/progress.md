@@ -5,9 +5,9 @@ review, finishes or is blocked. Format: `<the dashboard's conventions doc>`, sec
 
 ```progress
 stage: 2a
-step_id: stage2a-integrity
-step: the four integrity checks that read the matrix and the declared obs/var columns
-state: done
+step_id: stage2a-orientation
+step: the orientation check -- is the matrix stored cells x genes at all
+state: in_progress
 updated: 2026-12-23
 ```
 
@@ -23,7 +23,7 @@ See [plan.md](plan.md) for the full v1 plan.
 | 1 | Core: result model, strict contract loader, severity, report, `check` CLI, one real check | done |
 | 2a-matrix | `matrix.py` chunked adapter | done |
 | 2a-integrity | `checks/integrity.py`: shape, NaN/Inf, declared columns | done |
-| 2a-orientation | the genes x cells check | planned |
+| 2a-orientation | the genes x cells check | in progress |
 | 2b | `checks/representation.py` | planned |
 | 3 | `checks/split.py` | planned |
 | 4 | `checks/diff.py` + `diff` CLI | planned |
