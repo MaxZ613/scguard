@@ -1,0 +1,64 @@
+"""The check registry.
+
+`CHECK_IDS` is the set of ids a `severity:` entry may name. It is **append-only**: an id is
+never renamed or removed, because users pin severities and CI filters to it. Each stage of
+docs/plan.md appends its own ids here.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any
+
+from scguard.checks import integrity
+from scguard.results import CheckResult
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from scguard.contract import Contract
+
+#: Every check id that exists, in registration order. Append-only, never renamed.
+CHECK_IDS: tuple[str, ...] = (
+    "integrity.obs_index_unique",
+    "integrity.var_index_unique",
+)
+
+#: The checks `scguard check` runs. Order here is irrelevant: output is sorted by id.
+DEFAULT_CHECKS: tuple[Callable[[Any, Contract], CheckResult], ...] = (
+    integrity.check_obs_index_unique,
+    integrity.check_var_index_unique,
+)
+
+
+class CheckRegistryError(Exception):
+    """A check vanished, appeared twice, or reported an id that is not registered.
+
+    This is a bug in scguard, not in the user's data, and it is raised rather than reported:
+    a run that quietly dropped a check would read as green, which is the one outcome this
+    tool exists to prevent. The CLI turns it into exit 2.
+    """
+
+
+def run_checks(
+    adata: Any,
+    contract: Contract,
+    checks: Sequence[Callable[[Any, Contract], CheckResult]] | None = None,
+) -> list[CheckResult]:
+    """Run every check and collect its result. Pure: no printing, no mutation, no exit."""
+    selected: Iterable[Callable[[Any, Contract], CheckResult]] = DEFAULT_CHECKS if checks is None else checks
+    results = [check(adata, contract) for check in selected]
+
+    produced = [result.id for result in results]
+    repeated = sorted({check_id for check_id in produced if produced.count(check_id) > 1})
+    if repeated:
+        raise CheckRegistryError(f"two checks reported the same id: {', '.join(repeated)}")
+    unregistered = sorted(set(produced) - set(CHECK_IDS))
+    if unregistered:
+        raise CheckRegistryError(f"check id not in the registry: {', '.join(unregistered)}")
+    if checks is None:
+        missing = [check_id for check_id in CHECK_IDS if check_id not in produced]
+        if missing:
+            raise CheckRegistryError(f"registered check did not run: {', '.join(missing)}")
+    return results
+
+
+__all__ = ["CHECK_IDS", "DEFAULT_CHECKS", "CheckRegistryError", "integrity", "run_checks"]
