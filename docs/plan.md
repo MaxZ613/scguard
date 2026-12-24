@@ -292,7 +292,7 @@ into the schema in stage 1 and have been waiting for a reader.
 The JSON envelope is versioned from the start:
 
 ```json
-{"schema_version": 1, "tool_version": "0.1.0.dev0", "target": "...", "counts": {"pass": 9, "warn": 1, "fail": 0, "skipped": 2}, "exit_code": 0, "checks": [...]}
+{"schema_version": 2, "tool_version": "0.1.0.dev0", "command": "check", "target": "...", "counts": {"pass": 9, "warn": 1, "fail": 0, "skipped": 2}, "exit_code": 0, "checks": [...]}
 ```
 
 ## `diff`: density, not `nnz`
@@ -343,7 +343,29 @@ WARN 0.3933 -> 1.0000, and no failure anywhere. `diff.counts_conserved` is the o
 separates them. The gap is structural, not a threshold: under a declared aggregation no cell is
 shared, so `protected_layers` correctly stands down, and the aggregation is then judged by nothing.
 
-**Two limits, written down because a check that is silent about its blind spot is the thing this
+**But it separates them only by scale, not by assignment.** The sentence above, and this plan's
+older claim that conservation is "the strongest check in the tool", are both true of a pseudobulk
+that got the arithmetic wrong and false of one that got the bookkeeping wrong. As first written the
+check gathered every cell of every matched group into **one** region and compared **one** pooled
+per-gene total. The group labels chose which cells were included; they never paired a pre cell with
+its post row. So a PASS asserted that the pooled total per gene survived -- not that any group's
+total was right. Measured through the shipped CLI on 90 cells, 40 genes and 6 donors with
+deliberately uneven group sizes (25, 13, 13, 13, 13, 13, so a permutation moves real mass): a post
+holding exactly the right six total vectors **on the wrong six rows** produced output byte-identical
+to the correct one, exit 0 included. A fresh reviewer found it by reading and the planner then
+reproduced it from a fixture built independently.
+
+The docstring's premise was sound and pointed the other way: summing a group's cells cannot change
+a gene's pooled total, so a *changed* total proves damage. A PASS claims the converse, which does
+not follow. The fix is per-group comparison -- one column-sum vector per group, each against that
+group's post row -- in one pass over the matrix, which is strictly stronger, still exact and still
+threshold-free. **This is the assumed-convention bug in the tool's own code:** the check assumed
+that conservation pooled over groups implies conservation within them, met data written under
+another convention, and returned a confident wrong verdict rather than an error. Catching that is
+the entire premise of scguard, which is why it is written up here at length rather than fixed
+quietly.
+
+**Three limits, written down because a check that is silent about its blind spot is the thing this
 tool exists to catch.**
 
 1. *A rearrangement balanced on both axes is invisible.* Row sums miss anything that moves values
@@ -356,6 +378,25 @@ tool exists to catch.**
    conserved by nothing, and the check reports `skipped`, not `pass` -- correctly, but a user who
    never declares a layer gets no conservation check at all. The contract's `diff:` section is
    where that is fixed, by a user who knows which layer carries the counts.
+3. *A duplicated group row in post is invisible to every diff check.* Position lookup dedupes a
+   label to its first occurrence and both retention checks compare sets, so a post holding
+   `donor_A` twice passes retention at 6 of 6 levels and is conserved against only the first of the
+   two rows, while the file's real totals are inflated by a group's worth. The records already
+   carry `n_post` beside `n_post_distinct`; nothing compared them. An axis whose ids are not unique
+   gets a `warn` naming the repeated labels, because a check that cannot measure what it claims
+   does not pass.
+
+**`diff` inherits its orientation assumption and does not establish it.** On a *consistently
+transposed pair* -- both files genes-by-cells, which anndata writes without complaint -- every diff
+check measures the wrong axis against the wrong bound: a 0.333 cell retention is compared to a gene
+floor and passes, and four confident greens come back. The only thing standing between a user and
+that is running `scguard check` on each file first, where `integrity.orientation_plausible` lives,
+and nothing enforces it. Deliberately not fixed in stage 4: the honest options are a new check id
+(an append-only compatibility surface, not something to add in a night's fix round) or silently
+changing what the existing four checks mean. Stage 5 decides it. Until then the module docstring
+must not imply the precondition is established, and the narrow case where the declared aggregation
+key is absent from `obs` but present in `var` says so rather than recommending the key the user
+already set.
 
 **The registry had to split in two.** `CHECK_IDS` was both the severity surface and the set
 `run_checks` demands have run, which made the diff ids unregisterable: adding them so a user could
@@ -399,7 +440,11 @@ donor_id`, `diff` instead checks what aggregation must preserve:
   all pseudobulk rows. This is the strongest check in the whole tool: exact, needs no threshold,
   and it catches a wrong `groupby` key, a dropped group, a double-counted cell, and the classic
   mean-where-sum-was-meant (which conserves nothing and is invisible downstream because TMM
-  rescales it back to something plausible);
+  rescales it back to something plausible). **Written before it was built, and half wrong about the
+  `groupby` key:** a pooled per-gene total catches a key that changes *which cells are counted*, and
+  is blind to one that only changes *which group a cell lands in* -- the totals then move between
+  rows and the pool is untouched. Stage 4 shipped the pooled version, measured the blind spot, and
+  compares per group instead; see "What stage 4 settled";
 - one output row per group present in the input, none extra, none missing;
 - gene ids retained;
 - no `NaN` introduced.

@@ -17,7 +17,11 @@ from typing import Any
 from scguard import __version__
 
 #: Version of the `--json` envelope below. Bumped when its shape changes.
-SCHEMA_VERSION = 1
+#:
+#: 2 added `command`. The rule above says a shape change bumps it and an added key is a
+#: shape change, so it bumps -- while the tool is pre-release and there is nothing to
+#: break, which is the cheapest time to keep a rule rather than reinterpret it.
+SCHEMA_VERSION = 2
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -129,14 +133,23 @@ def build_envelope(
     target: object,
     results: Iterable[CheckResult],
     *,
+    command: str,
     exit_code: int | None = None,
 ) -> dict[str, Any]:
-    """The `--json` envelope, exactly as docs/plan.md specifies it."""
+    """The `--json` envelope, exactly as docs/plan.md specifies it.
+
+    `command` names the subcommand that produced these records. It is required rather than
+    defaulting to `check`, because a default is a guess: the human header carried exactly
+    such a default and so announced `scguard check` over a diff's results. A reader of the
+    envelope could otherwise only infer the command from the check ids or from the `->` in
+    `target`, which is the same guess one layer down.
+    """
     ordered = by_id(results)
     code = exit_code_for(ordered) if exit_code is None else exit_code
     return {
         "schema_version": SCHEMA_VERSION,
         "tool_version": __version__,
+        "command": command,
         "target": str(target),
         "counts": count_statuses(ordered),
         "exit_code": code,

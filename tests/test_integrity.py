@@ -794,7 +794,7 @@ def test_details_are_json_safe() -> None:
     contract = contract_of(
         {"allow_nan": False, "obs_columns": {"n_genes": {"kind": "integer", "min": 0, "max": 3}}}
     )
-    envelope = build_envelope("synthetic.h5ad", run_checks(adata, contract))
+    envelope = build_envelope("synthetic.h5ad", run_checks(adata, contract), command="check")
     assert json.loads(render_json(envelope))["counts"]["fail"] == 1
 
 

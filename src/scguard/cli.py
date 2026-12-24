@@ -120,8 +120,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="compare two .h5ad files: what a pipeline step did or did not preserve",
         description=(
             "Compare two .h5ad files against a contract's `diff:` section: cell and gene "
-            "retention, protected layers and density. The two files are judged in the order "
-            "given and are never reordered."
+            "retention, protected layers, density, and whether a declared aggregation "
+            "conserved its counts. The two files are judged in the order given and are "
+            "never reordered."
         ),
     )
     diff.add_argument("pre", metavar="PRE.H5AD", help="the .h5ad from before the step")
@@ -138,7 +139,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     code = exit_code_for(results)
 
     if args.as_json:
-        output = render_json(build_envelope(args.path, results, exit_code=code))
+        output = render_json(build_envelope(args.path, results, command="check", exit_code=code))
     else:
         output = render_human(args.path, results, strict=args.strict)
     _write_out(output)
@@ -159,7 +160,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
     target = f"{args.pre} -> {args.post}"
     if args.as_json:
-        output = render_json(build_envelope(target, results, exit_code=code))
+        output = render_json(build_envelope(target, results, command="diff", exit_code=code))
     else:
         output = render_human(target, results, strict=args.strict, verb="diff")
     _write_out(output)

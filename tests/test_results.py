@@ -171,8 +171,16 @@ def test_exit_code(statuses: list[Status], expected: int):
 
 def test_envelope_has_every_field_and_sorted_checks():
     results = [result(VAR, Status.SKIPPED), result(OBS, Status.FAIL)]
-    envelope = build_envelope("some/file.h5ad", results)
-    assert list(envelope) == ["schema_version", "tool_version", "target", "counts", "exit_code", "checks"]
+    envelope = build_envelope("some/file.h5ad", results, command="check")
+    assert list(envelope) == [
+        "schema_version",
+        "tool_version",
+        "command",
+        "target",
+        "counts",
+        "exit_code",
+        "checks",
+    ]
     assert envelope["schema_version"] == SCHEMA_VERSION
     assert envelope["tool_version"] == __version__
     assert envelope["target"] == "some/file.h5ad"
@@ -182,12 +190,12 @@ def test_envelope_has_every_field_and_sorted_checks():
 
 
 def test_envelope_counts_sum_to_the_number_of_checks():
-    envelope = build_envelope("f", [result(OBS, Status.PASS), result(VAR, Status.WARN)])
+    envelope = build_envelope("f", [result(OBS, Status.PASS), result(VAR, Status.WARN)], command="check")
     assert sum(envelope["counts"].values()) == len(envelope["checks"]) == 2
 
 
 def test_envelope_accepts_an_explicit_exit_code():
-    envelope = build_envelope("f", [result(OBS, Status.PASS)], exit_code=2)
+    envelope = build_envelope("f", [result(OBS, Status.PASS)], command="check", exit_code=2)
     assert envelope["exit_code"] == 2
 
 
@@ -288,4 +296,4 @@ def test_checks_registered_out_of_order_still_render_in_id_order(build_adata):
 
     text = render_human("f.h5ad", apply_policy(measured))
     assert text.index(OBS) < text.index(VAR)
-    assert [item["id"] for item in build_envelope("f", measured)["checks"]] == [OBS, VAR]
+    assert [item["id"] for item in build_envelope("f", measured, command="check")["checks"]] == [OBS, VAR]

@@ -328,3 +328,10 @@ def test_two_processes_with_different_hash_seeds_agree_byte_for_byte(write_h5ad,
     ]
     assert outputs[0].returncode == outputs[1].returncode == 1
     assert outputs[0].stdout == outputs[1].stdout
+
+
+def test_the_check_command_stamps_its_own_name_in_the_envelope(write_h5ad, write_contract, capsys):
+    _, out, _ = run(
+        ["check", str(write_h5ad()), "--contract", str(write_contract(UNIQUE_INDICES)), "--json"], capsys
+    )
+    assert json.loads(out)["command"] == "check"

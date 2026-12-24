@@ -72,8 +72,16 @@ def test_human_summary_survives_no_checks():
 
 
 def test_json_parses_and_carries_the_whole_envelope():
-    payload = json.loads(render_json(build_envelope("f.h5ad", results())))
-    assert set(payload) == {"schema_version", "tool_version", "target", "counts", "exit_code", "checks"}
+    payload = json.loads(render_json(build_envelope("f.h5ad", results(), command="check")))
+    assert set(payload) == {
+        "schema_version",
+        "tool_version",
+        "command",
+        "target",
+        "counts",
+        "exit_code",
+        "checks",
+    }
     assert payload["counts"] == {"pass": 0, "warn": 0, "fail": 1, "skipped": 1}
     assert sum(payload["counts"].values()) == len(payload["checks"])
     assert [check["id"] for check in payload["checks"]] == [OBS, VAR]
@@ -81,17 +89,29 @@ def test_json_parses_and_carries_the_whole_envelope():
 
 
 def test_json_ends_with_a_newline():
-    assert render_json(build_envelope("f.h5ad", results())).endswith("\n")
+    assert render_json(build_envelope("f.h5ad", results(), command="check")).endswith("\n")
 
 
 def test_json_encodes_numpy_scalars_in_details():
     record = CheckResult(OBS, Status.PASS, "ok", {"n_obs": np.int64(4), "frac": np.float32(0.5)})
-    payload = json.loads(render_json(build_envelope("f.h5ad", [record])))
+    payload = json.loads(render_json(build_envelope("f.h5ad", [record], command="check")))
     assert payload["checks"][0]["details"]["n_obs"] == 4
     assert payload["checks"][0]["details"]["frac"] == 0.5
 
 
 def test_json_degrades_an_unencodable_detail_instead_of_crashing():
     record = CheckResult(OBS, Status.PASS, "ok", {"what": object()})
-    payload = json.loads(render_json(build_envelope("f.h5ad", [record])))
+    payload = json.loads(render_json(build_envelope("f.h5ad", [record], command="check")))
     assert "object object" in payload["checks"][0]["details"]["what"]
+
+
+def test_the_envelope_names_the_subcommand_that_produced_it():
+    """A reader must not have to infer the command from the ids or from a `->` in `target`.
+
+    The human header carried exactly that inference as a default and announced `scguard check`
+    over a diff's results; the envelope says it outright instead.
+    """
+    assert json.loads(render_json(build_envelope("f.h5ad", results(), command="check")))["command"] == "check"
+    assert (
+        json.loads(render_json(build_envelope("pre -> post", results(), command="diff")))["command"] == "diff"
+    )
