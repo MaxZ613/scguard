@@ -5,10 +5,10 @@ review, finishes or is blocked. `state` must be one of `planned`, `building`, `r
 anything else is not a state the reader knows. Format: `<the dashboard's conventions doc>`, section 1.
 
 ```progress
-stage: 4
-step_id: stage4-diff
-step: the diff command -- retention, protected layers, density, per-group counts conservation
-state: done
+stage: 5
+step_id: stage5-front-door
+step: README examples, sample contract, wheel install, and diff's own orientation precondition
+state: building
 updated: 2026-12-24
 ```
 
