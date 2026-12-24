@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import os
 import sys
+import warnings
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,20 @@ from scguard.results import EXIT_ERROR, apply_policy, build_envelope, exit_code_
 
 class InputError(Exception):
     """The target file could not be read. The CLI turns this into exit 2."""
+
+
+#: anndata's notice when an index repeats a label, matched on its *message*, not its category.
+#: A duplicated index is something scguard reports itself, as a `fail` with the labels named, so
+#: the library's version of the same news is noise on a user's stderr. Matching the text keeps it
+#: narrow: anything else anndata wants to say about a file still gets through.
+_DUPLICATE_NAMES_NOTICE = r".*names are not unique.*"
+
+
+def _read_h5ad(target: Path, **kwargs: Any) -> Any:
+    """`anndata.read_h5ad` with the duplicate-name notice silenced, and nothing else."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=_DUPLICATE_NAMES_NOTICE)
+        return anndata.read_h5ad(target, **kwargs)
 
 
 @contextlib.contextmanager
@@ -45,10 +60,10 @@ def open_adata(path: str | Path) -> Iterator[Any]:
     if not target.is_file():
         raise InputError(f"cannot read {target}: no such file")
     try:
-        adata = anndata.read_h5ad(target, backed="r")
+        adata = _read_h5ad(target, backed="r")
     except Exception:  # anndata raises OSError, KeyError, ValueError ... depending on the damage
         try:
-            adata = anndata.read_h5ad(target)
+            adata = _read_h5ad(target)
         except Exception as exc:
             raise InputError(f"cannot read {target} as an .h5ad file: {exc}") from exc
     try:

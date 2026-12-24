@@ -796,3 +796,547 @@ def test_details_are_json_safe() -> None:
     )
     envelope = build_envelope("synthetic.h5ad", run_checks(adata, contract))
     assert json.loads(render_json(envelope))["counts"]["fail"] == 1
+
+
+# ------------------------------------------- 6. orientation: is the matrix the way round?
+#
+# The check that decides whether any other check's answer is about what the user thinks it is
+# about. Every behaviour below that can be stated with *realistic* identifiers is: `cell_0` /
+# `gene_0` are this repo's house style, and a check tuned only to them would meet its first
+# Ensembl file in production (plan.md: a measurement taken in the wrong environment).
+
+ORIENTATION = "integrity.orientation_plausible"
+
+#: Cryptic labels -- a real shape this check must call `unknown` rather than guess at.
+CRYPTIC_OBS = [f"s{i}" for i in range(12)]
+CRYPTIC_VAR = [f"f{j}" for j in range(15)]
+
+#: Real human symbols, including the two hyphenated shapes that trip a naive regex.
+SYMBOLS = ["CD3E", "MT-CO1", "HLA-DRB1", "TP53", "EGFR", "FOXP3", "IL2RA", "PTPRC", "NKG7"]
+
+
+def barcodes(n: int, *, suffix: str = "-1") -> list[str]:
+    """`n` distinct 10x-style 16-mers, `ACGTACGTACGTACGT-1`-shaped. Deterministic by index."""
+    out = []
+    for i in range(n):
+        value, digits = i, []
+        for _ in range(16):
+            digits.append("ACGT"[value % 4])
+            value //= 4
+        out.append("".join(reversed(digits)) + suffix)
+    return out
+
+
+def ensembl(n: int) -> list[str]:
+    """`n` distinct Ensembl-shaped accessions, `ENSG00000141510`-shaped."""
+    return [f"ENSG{i:011d}" for i in range(n)]
+
+
+def make_labelled(
+    obs_names: Any,
+    var_names: Any,
+    *,
+    obs: Mapping[str, Any] | None = None,
+    var: Mapping[str, Any] | None = None,
+) -> anndata.AnnData:
+    """An AnnData with the labels and annotation columns this check reads, and nothing else."""
+    rows = pd.Index(list(obs_names), dtype=str)
+    cols = pd.Index(list(var_names), dtype=str)
+    obs_df = pd.DataFrame(index=rows)
+    for name, column in (obs or {}).items():
+        obs_df[name] = _as_series(column, rows)
+    var_df = pd.DataFrame(index=cols)
+    for name, column in (var or {}).items():
+        var_df[name] = _as_series(column, cols)
+    x = np.zeros((len(rows), len(cols)), dtype=np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return anndata.AnnData(X=x, obs=obs_df, var=var_df)
+
+
+def orient(adata: anndata.AnnData, *, flag: Any = True) -> Any:
+    return integrity.check_orientation_plausible(adata, contract_of({"check_orientation": flag}))
+
+
+# --- it never comes back green without evidence ---------------------------------------------
+
+
+def test_cryptic_labels_on_both_axes_warn_and_do_not_pass() -> None:
+    """The central rule: no evidence is `warn`, never `pass`."""
+    result = orient(make_labelled(CRYPTIC_OBS, CRYPTIC_VAR))
+    assert result.id == ORIENTATION
+    assert result.status is Status.WARN
+    assert result.status is not Status.PASS
+    assert result.details["reason"] == "indeterminate"
+    assert result.details["obs"]["reading"] == "unknown"
+    assert result.details["var"]["reading"] == "unknown"
+
+
+def test_gene_identifiers_on_both_axes_are_conflicting_not_a_coin_toss() -> None:
+    result = orient(make_labelled(ensembl(12), ensembl(15)))
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "conflicting_evidence"
+
+
+def test_contradictory_signals_on_one_axis_are_conflicting() -> None:
+    """A gene-only and a cell-only column name on the same axis resolve nothing."""
+    adata = make_labelled(
+        CRYPTIC_OBS,
+        CRYPTIC_VAR,
+        obs={"highly_variable": [True] * len(CRYPTIC_OBS), "n_genes": list(range(len(CRYPTIC_OBS)))},
+    )
+    result = orient(adata)
+    assert result.status is Status.WARN
+    assert result.details["reason"] == "conflicting_evidence"
+    assert result.details["obs_reading"] == "conflict"
+
+
+# --- the ordinary file passes, on realistic identifiers --------------------------------------
+
+
+def test_realistic_cells_x_genes_passes() -> None:
+    result = orient(make_labelled(barcodes(40), ensembl(60)))
+    assert result.status is Status.PASS
+    assert result.details["reason"] == "cells_x_genes"
+    assert result.details["obs"]["morphology_counts"]["barcode"] == 40
+    assert result.details["var"]["morphology_counts"]["ensembl"] == 60
+
+
+def test_bare_barcodes_and_versioned_accessions_pass() -> None:
+    """No `-1` suffix on the barcodes, a `.3` version suffix on the accessions."""
+    adata = make_labelled(
+        barcodes(30, suffix=""),
+        [f"{name}.3" for name in ensembl(40)],
+    )
+    assert orient(adata).details["reason"] == "cells_x_genes"
+
+
+def test_symbol_shaped_var_names_pass() -> None:
+    result = orient(make_labelled(barcodes(20), SYMBOLS))
+    assert result.status is Status.PASS
+    assert result.details["var"]["morphology_counts"]["symbol"] == len(SYMBOLS)
+
+
+def test_the_house_synthetic_fixture_passes() -> None:
+    """`cell_0` / `gene_0` -- and not the only passing fixture, see the tests above."""
+    result = orient(make())
+    assert result.status is Status.PASS
+    assert result.details["obs"]["morphology_counts"]["cell_prefix"] == 4
+    assert result.details["var"]["morphology_counts"]["gene_prefix"] == 3
+
+
+@pytest.mark.parametrize(
+    ("obs_names", "var_names", "reason"),
+    [
+        (barcodes(20), CRYPTIC_VAR, "obs_is_cells_var_unknown"),
+        (CRYPTIC_OBS, ensembl(15), "var_is_genes_obs_unknown"),
+    ],
+)
+def test_one_axis_recognised_and_right_passes(obs_names: Any, var_names: Any, reason: str) -> None:
+    result = orient(make_labelled(obs_names, var_names))
+    assert result.status is Status.PASS
+    assert result.details["reason"] == reason
+    assert "not recognised either way" in result.message
+
+
+# --- the headline: the transposed file the audit wrote ---------------------------------------
+
+
+def test_a_genuinely_transposed_file_on_disk_fails(tmp_path: Path) -> None:
+    """plan.md convention C, written out and read back: 600 genes x 400 cells on disk.
+
+    This is the probe's own case. A row-sum CV on this file returns 1.896785 -- a well-formed
+    number that is a statement about genes -- and nothing anywhere raises.
+    """
+    upright = make_labelled(
+        barcodes(400),
+        ensembl(600),
+        obs={"cell_type": ["T cell"] * 400},
+        var={"highly_variable": [True] * 600},
+    )
+    path = write(upright.T.copy(), tmp_path / "transposed.h5ad")
+    loaded = anndata.read_h5ad(path)
+    assert loaded.shape == (600, 400)
+
+    result = orient(loaded)
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "axes_swapped"
+    assert result.details["obs_reading"] == "genes"
+    assert result.details["var_reading"] == "cells"
+    # G2: `.T` carried the annotation columns across, so both signals agree.
+    assert result.details["obs"]["gene_only_columns"] == ["highly_variable"]
+    assert result.details["var"]["cell_only_columns"] == ["cell_type"]
+    assert "adata.T" in result.message
+
+
+def test_the_same_file_upright_passes(tmp_path: Path) -> None:
+    """The control for the test above: same labels, same columns, written the right way round."""
+    upright = make_labelled(
+        barcodes(400),
+        ensembl(600),
+        obs={"cell_type": ["T cell"] * 400},
+        var={"highly_variable": [True] * 600},
+    )
+    loaded = anndata.read_h5ad(write(upright, tmp_path / "upright.h5ad"))
+    result = orient(loaded)
+    assert result.status is Status.PASS
+    assert result.details["reason"] == "cells_x_genes"
+
+
+@pytest.mark.parametrize(
+    ("obs_names", "var_names", "reason"),
+    [
+        (ensembl(15), CRYPTIC_VAR, "obs_carries_gene_identifiers"),
+        (CRYPTIC_OBS, barcodes(20), "var_carries_cell_identifiers"),
+    ],
+)
+def test_one_axis_recognised_and_wrong_fails(obs_names: Any, var_names: Any, reason: str) -> None:
+    result = orient(make_labelled(obs_names, var_names))
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == reason
+    assert "adata.T" in result.message
+
+
+def test_highly_variable_on_obs_fails_on_its_own() -> None:
+    """Metadata alone, with cryptic labels on both axes: no convention puts it on `obs`."""
+    adata = make_labelled(CRYPTIC_OBS, CRYPTIC_VAR, obs={"highly_variable": [True] * len(CRYPTIC_OBS)})
+    result = orient(adata)
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "obs_carries_gene_identifiers"
+    assert result.details["obs"]["gene_only_columns"] == ["highly_variable"]
+    assert "`highly_variable`" in result.message
+
+
+def test_a_name_on_neither_list_contributes_nothing() -> None:
+    """`total_counts` and `batch` sit on either axis in the wild, so they say nothing."""
+    adata = make_labelled(
+        CRYPTIC_OBS,
+        CRYPTIC_VAR,
+        obs={"total_counts": [1.0] * len(CRYPTIC_OBS), "batch": ["a"] * len(CRYPTIC_OBS)},
+        var={"total_counts": [1.0] * len(CRYPTIC_VAR)},
+    )
+    assert orient(adata).details["reason"] == "indeterminate"
+
+
+# --- the shape gets no vote -------------------------------------------------------------------
+
+
+def test_many_more_genes_than_cells_passes_and_the_reverse_fails() -> None:
+    """500 x 2000 with good labels passes; 2000 x 500 with the labels reversed fails.
+
+    The shapes are each other's mirror image, so nothing here is decided by the ratio.
+    """
+    wide = orient(make_labelled(barcodes(500), ensembl(2000)))
+    assert wide.status is Status.PASS
+    assert wide.details["n_obs"] == 500
+    assert wide.details["n_vars"] == 2000
+
+    tall = orient(make_labelled(ensembl(2000), barcodes(500)))
+    assert tall.status is Status.FAIL
+    assert tall.details["reason"] == "axes_swapped"
+
+
+def test_the_shape_travels_as_context_only() -> None:
+    result = orient(make_labelled(barcodes(40), ensembl(60)))
+    assert result.details["shape_is_context_only"] is True
+    assert "not used as evidence" in result.message
+
+
+# --- sampling ----------------------------------------------------------------------------------
+
+
+def test_sampling_is_deterministic_across_runs() -> None:
+    adata = make_labelled(barcodes(5000), ensembl(5000))
+    first, second = orient(adata), orient(adata)
+    assert first.details["obs"]["morphology_counts"] == second.details["obs"]["morphology_counts"]
+    assert first.details["var"]["morphology_counts"] == second.details["var"]["morphology_counts"]
+    assert first.message == second.message
+    assert first.details["var"]["n_sampled"] == 500
+
+
+def test_sampling_is_not_the_first_n() -> None:
+    """The first 500 var labels are Ensembl and the remaining 1500 are cryptic.
+
+    A first-500 implementation reads this axis as a confident gene axis (500 of 500). An
+    evenly-spaced sample sees a quarter of them, reads `unknown`, and says so.
+    """
+    sorted_axis = ensembl(500) + [f"f{j}" for j in range(1500)]
+    result = orient(make_labelled(barcodes(100), sorted_axis))
+    counts = result.details["var"]["morphology_counts"]
+    assert result.details["var"]["n_sampled"] == 500
+    assert counts["ensembl"] == 125  # a first-N sample would say 500
+    assert counts["unknown"] == 375
+    assert result.details["var"]["reading"] == "unknown"
+    assert result.details["reason"] == "obs_is_cells_var_unknown"
+
+
+def test_a_near_even_split_does_not_read_as_anything() -> None:
+    """340 of 500 is not a two-thirds majority, and the counts are reported either way."""
+    half = ensembl(5) + [f"f{j}" for j in range(5)]
+    result = orient(make_labelled(barcodes(20), half))
+    assert result.details["var"]["reading"] == "unknown"
+    assert result.details["var"]["morphology_counts"]["ensembl"] == 5
+    assert result.details["majority_fraction"] == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize(("n_obs", "n_vars"), [(1, 1), (1, 60), (40, 1)])
+def test_a_single_cell_or_single_gene_does_not_crash(n_obs: int, n_vars: int) -> None:
+    result = orient(make_labelled(barcodes(n_obs), ensembl(n_vars)))
+    assert result.status is Status.PASS
+    assert result.details["obs"]["n_sampled"] == n_obs
+
+
+def test_an_empty_axis_does_not_crash() -> None:
+    """`shape_nonempty` fails this file; orientation still has to return one record."""
+    result = orient(make_labelled([], ensembl(5)))
+    assert result.id == ORIENTATION
+    assert result.details["obs"]["n_sampled"] == 0
+    assert result.details["reason"] == "var_is_genes_obs_unknown"
+
+
+# --- skipping ------------------------------------------------------------------------------------
+
+
+def test_orientation_section_absent_is_skipped() -> None:
+    result = integrity.check_orientation_plausible(make(), contract_of())
+    assert result.status is Status.SKIPPED
+    assert result.details["reason"] == "section_absent"
+
+
+def test_orientation_key_absent_is_skipped() -> None:
+    result = integrity.check_orientation_plausible(make(), contract_of({"require_unique_obs_index": True}))
+    assert result.status is Status.SKIPPED
+    assert result.details["reason"] == "key_absent"
+
+
+def test_orientation_false_is_skipped_not_passed() -> None:
+    result = orient(make(), flag=False)
+    assert result.status is Status.SKIPPED
+    assert result.details["reason"] == "not_required"
+
+
+# --- it reads no matrix, and it is registered -------------------------------------------------
+
+
+def test_orientation_reads_no_matrix() -> None:
+    """A file whose `X` raises on any access still gets a verdict from the labels alone."""
+
+    class Exploding:
+        shape = (4, 3)
+
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"orientation touched the matrix: .{name}")
+
+        def __getitem__(self, item: Any) -> Any:
+            raise AssertionError("orientation sliced the matrix")
+
+    adata = make_labelled(barcodes(4), ensembl(3))
+    object.__setattr__(adata, "_X", Exploding())
+    assert orient(adata).status is Status.PASS
+
+
+def test_orientation_is_registered_and_runs_with_the_rest() -> None:
+    assert CHECK_IDS[-1] == ORIENTATION
+    assert len(CHECK_IDS) == 7
+    results = run_checks(make(), contract_of({"check_orientation": True}))
+    assert {result.id for result in results} == set(CHECK_IDS)
+    assert next(r for r in results if r.id == ORIENTATION).status is Status.PASS
+
+
+# --- the batched extra: anndata's duplicate-name notice stays off the user's stderr ------------
+
+
+def test_the_cli_reports_a_duplicate_index_without_leaking_anndatas_warning(tmp_path: Path) -> None:
+    """A `fail` on stdout, a clean stderr.
+
+    This test belongs in `tests/test_cli.py`; it lives here because that file is the planner's
+    this step (its hard-coded tallies are being fixed at the mechanism level). Run out of
+    process on purpose: pytest's own warning capture would hide the leak in-process.
+    """
+    import subprocess  # local: this is the one test in this module that shells out
+    import sys
+
+    import yaml
+
+    target = tmp_path / "duplicated.h5ad"
+    write(make_labelled(["cell_0", "cell_1", "cell_0"], ensembl(3)), target)
+    contract = tmp_path / "contract.yaml"
+    contract.write_text(
+        yaml.safe_dump({"version": 1, "integrity": {"require_unique_obs_index": True}}),
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "scguard.cli", "check", str(target), "--contract", str(contract)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 1
+    assert "FAIL" in completed.stdout
+    assert "'cell_0'" in completed.stdout
+    assert completed.stderr == ""
+
+
+# --- the symbol shape is not decisive, and barcodes come wearing decorations ------------------
+#
+# Every test below was written from a self-review question: *on which real file does this check
+# state the wrong axis with confidence, and which ordinary file does it call indeterminate?*
+# Each one failed before the fix it pins.
+
+#: Mouse symbols. Title case, so this check reads them as `unknown` -- which is the point: the
+#: axis they label is identified by the *other* axis, never by a guess at these.
+MOUSE_SYMBOLS = ["Xkr4", "Rp1", "Sox17", "Mrpl15", "Lypla1", "Tcea1", "Actb", "Gapdh", "Malat1"]
+
+#: Plate wells. Symbol-shaped to any regex, and not a gene in sight: a SMART-seq plate, a
+#: pseudobulk design (`CTRL1`, `KO12`) and a GEO accession (`GSM4293024`) all look like this.
+WELLS = [f"{row}{column}" for row in "ABCDEFGH" for column in range(1, 13)]
+
+#: Every barcode spelling this check should recognise, as written by the tools that write them.
+BARCODE_SPELLINGS = [
+    "AAACCTGAGAAACCAT",  # bare, as a `.mtx` import leaves it
+    "AAACCTGAGAAACCAT-1",  # 10x
+    "AAACCTGAGAAACCAT-1-0",  # a second suffix, from `anndata.concat`
+    "AAACCTGAGAAACCAT-1_1",  # a Seurat merge
+    "AAACCTGAGAAACCAT.1",  # R's `make.unique`
+    "AAACCTGAGAAACCAT-L001",  # a lane
+    "AAACCTGAGAAACCAT-1-TSP2",  # a donor suffix (Tabula Sapiens)
+    "10X_P7_4_AAACCTGAGAAACCAT-1",  # two prefix segments (Tabula Muris)
+    "donor1_tissueA_AAACCTGAGAAACCAT-1",
+    "PT1-AAACCTGAGAAACCAT",
+    "sample:AAACCTGAGAAACCAT-1",
+]
+
+
+def test_a_plate_against_unrecognised_gene_names_is_not_a_pass() -> None:
+    """A SMART-seq plate stored genes x wells: `A1 ... H12` is symbol-shaped but names no gene,
+    so this is indeterminate -- the old reading called it a pass, about the wrong axis."""
+    result = orient(make_labelled(MOUSE_SYMBOLS, WELLS))
+    assert result.status is Status.WARN
+    assert result.status is not Status.PASS
+    assert result.details["reason"] == "indeterminate"
+    assert result.details["var"]["morphology_reading"] == "genes_provisional"
+    assert result.details["var"]["reading"] == "unknown"
+    assert result.details["var"]["reading_was_provisional"] is True
+    assert "symbol-shaped alone does not name an axis" in result.message
+
+
+def test_wells_on_obs_do_not_fail_an_upright_file() -> None:
+    """The mirror: a correct file whose rows are wells must not be told to transpose itself."""
+    result = orient(make_labelled(WELLS, MOUSE_SYMBOLS))
+    assert result.status is Status.WARN
+    assert result.status is not Status.FAIL
+    assert result.details["reason"] == "indeterminate"
+    assert "adata.T" not in result.message
+
+
+def test_a_symbol_shaped_axis_passes_once_the_other_axis_names_cells() -> None:
+    """Corroborated, the same shape is enough: barcodes x symbols is the commonest real file."""
+    result = orient(make_labelled(barcodes(20), SYMBOLS))
+    assert result.status is Status.PASS
+    assert result.details["reason"] == "cells_x_genes"
+    assert result.details["var"]["morphology_reading"] == "genes_provisional"
+    assert result.details["var"]["reading"] == "genes"
+    assert result.details["var"]["reading_was_provisional"] is True
+
+
+def test_a_gene_only_column_corroborates_a_symbol_shaped_axis() -> None:
+    """The other way to earn it: `highly_variable` on the same axis as the symbols."""
+    result = orient(
+        make_labelled(
+            CRYPTIC_OBS,
+            WELLS,
+            var={"highly_variable": [True] * len(WELLS)},
+        )
+    )
+    assert result.status is Status.PASS
+    assert result.details["reason"] == "var_is_genes_obs_unknown"
+
+
+def test_a_cell_only_column_outweighs_a_symbol_shaped_axis() -> None:
+    """`cell_type` on the plate's own axis: the wells label cells, whatever they look like."""
+    result = orient(make_labelled(WELLS, ensembl(15), obs={"cell_type": ["T cell"] * len(WELLS)}))
+    assert result.status is Status.PASS
+    assert result.details["reason"] == "cells_x_genes"
+    assert result.details["obs"]["reading"] == "cells"
+
+
+def test_a_distinctive_gene_shape_is_still_decisive_on_its_own() -> None:
+    """Fix B loosened nothing for Ensembl accessions: obs full of them still fails alone."""
+    result = orient(make_labelled(ensembl(12), CRYPTIC_VAR))
+    assert result.status is Status.FAIL
+    assert result.details["reason"] == "obs_carries_gene_identifiers"
+
+
+@pytest.mark.parametrize("spelling", BARCODE_SPELLINGS)
+def test_every_real_barcode_spelling_reads_as_a_barcode(spelling: str) -> None:
+    """One per spelling, so a failure names the decoration that broke."""
+    result = orient(make_labelled([spelling] * 1, ensembl(4)))
+    assert result.details["obs"]["morphology_counts"]["barcode"] == 1
+    assert result.details["reason"] == "cells_x_genes"
+
+
+def test_the_cellxgene_spelling_passes_with_both_axes_read() -> None:
+    """`AAACCCAAGAAACTCA-1-0` is the most downloaded `.h5ad` flavour's row label."""
+    names = [f"{name}-0" for name in barcodes(25)]
+    result = orient(make_labelled(names, ensembl(40)))
+    assert result.status is Status.PASS
+    assert result.details["reason"] == "cells_x_genes"
+    assert result.details["obs"]["morphology_counts"]["barcode"] == 25
+
+
+def test_a_gene_identifier_is_never_read_as_a_barcode() -> None:
+    """The widened barcode shape must not swallow gene ids: none of these has a 12-base run."""
+    names = ["ENSG00000141510", "MT-CO1", "AT1G01010", "TTN", "HLA-DRB1", "ENSMUSG00000051951"]
+    result = orient(make_labelled(barcodes(10), names))
+    assert result.details["var"]["morphology_counts"]["barcode"] == 0
+
+
+def test_n_cells_on_obs_contributes_nothing() -> None:
+    """A pseudobulk or metacell object counts its members in `obs['n_cells']`, so that name
+    cannot identify an axis -- and must not fail an upright file."""
+    adata = make_labelled(
+        CRYPTIC_OBS,
+        CRYPTIC_VAR,
+        obs={"n_cells": list(range(len(CRYPTIC_OBS)))},
+    )
+    result = orient(adata)
+    assert result.status is not Status.FAIL
+    assert result.details["reason"] == "indeterminate"
+    assert result.details["obs"]["gene_only_columns"] == []
+
+
+# --- the shape still gets no vote, on a file whose shape says the opposite ---------------------
+
+
+@pytest.mark.parametrize(
+    ("obs_names", "var_names", "status", "reason"),
+    [
+        (barcodes(60), ensembl(20), Status.PASS, "cells_x_genes"),
+        (ensembl(20), barcodes(60), Status.FAIL, "axes_swapped"),
+    ],
+)
+def test_the_labels_win_against_the_shape(
+    obs_names: Any, var_names: Any, status: Status, reason: str
+) -> None:
+    """60 cells x 20 genes passes and 20 x 60 fails -- the reverse of what counting the axes
+    would say. A check that voted on the shape survives every other test in this file."""
+    result = orient(make_labelled(obs_names, var_names))
+    assert result.status is status
+    assert result.details["reason"] == reason
+
+
+# --- the majority threshold is two thirds, not a bare majority ---------------------------------
+
+
+@pytest.mark.parametrize(
+    ("n_barcodes", "reason"),
+    [(7, "obs_is_cells_var_unknown"), (6, "indeterminate")],
+)
+def test_two_thirds_of_ten_is_seven(n_barcodes: int, reason: str) -> None:
+    """Ten labels need seven to read as anything: six of ten is a bare majority, which this
+    check does not accept -- pin the fraction, not just `more than half`."""
+    names = barcodes(n_barcodes) + [f"s{i}" for i in range(10 - n_barcodes)]
+    result = orient(make_labelled(names, CRYPTIC_VAR))
+    assert result.details["obs"]["n_sampled"] == 10
+    assert result.details["reason"] == reason

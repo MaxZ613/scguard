@@ -117,6 +117,7 @@ _SCHEMA = _Section(
                 "require_unique_obs_index": _BOOL,
                 "require_unique_var_index": _BOOL,
                 "allow_nan": _BOOL,
+                "check_orientation": _BOOL,
                 "allow_inf": _BOOL,
                 "obs_columns": _FreeSection(_COLUMN_SPEC),
                 "var_columns": _FreeSection(_COLUMN_SPEC),
