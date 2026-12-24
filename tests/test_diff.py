@@ -1819,27 +1819,31 @@ def cryptic(n_obs: int = 6, n_vars: int = 5) -> anndata.AnnData:
 def test_a_consistently_transposed_pair_no_longer_comes_back_green():
     """The headline case of the whole audit, and the proof the old behaviour is gone.
 
-    A step that really lost two thirds of its cells, stored genes x cells on both sides. The five
-    contract-gated checks still report exactly what they reported before this check existed, and
-    the run used to exit 0 on it.
+    A step that really lost two thirds of its cells, stored genes x cells on both sides. The run
+    used to exit 0 on it with four confident greens.
 
     Which of those numbers were wrong, exactly -- the module docstring makes this claim, so a test
     is where it is kept honest: the two *retention* numbers swapped axes, the real 0.3333 cell
     retention arriving as a gene retention against the ten-times-lower gene floor and the gene
-    axis arriving as a cell retention of 1.0000. `density` and `protected_layers` are invariant
-    under a consistent transposition -- both intersect the two axes and compare the same entries
-    either way round -- so their greens here are *true* statements, asserted as such below.
+    axis arriving as a cell retention of 1.0000. Both now `warn`, keeping the number they
+    measured (stage 5c). `density` and `protected_layers` are invariant under a consistent
+    transposition -- both intersect the two axes and compare the same entries either way round --
+    so their greens here are *true* statements and stay `pass`, asserted as such below.
     `counts_conserved` stands down for want of a key.
     """
     values = counts()
     pre, post = transposed(cell_pre(values)), transposed(qc_filter(values, 100))
     results = run_diff_checks(pre, post, contract_for(BOUNDS))
 
-    # What the other five still say, unchanged: this check adds a verdict, it does not alter theirs.
-    assert status_of(results, CELL_RETENTION) is Status.PASS
+    # The two axis-dependent numbers are unchanged; what went is the entitlement to their names.
+    assert status_of(results, CELL_RETENTION) is Status.WARN
     assert record(results, CELL_RETENTION).details["retention"] == 1.0
-    assert status_of(results, GENE_RETENTION) is Status.PASS
+    assert record(results, CELL_RETENTION).details["reason"] == "orientation_unestablished"
+    assert record(results, CELL_RETENTION).details["orientation_reason"] == "both_transposed"
+    assert "1.0000" in record(results, CELL_RETENTION).message
+    assert status_of(results, GENE_RETENTION) is Status.WARN
     assert record(results, GENE_RETENTION).details["retention"] == pytest.approx(1 / 3, abs=1e-9)
+    assert record(results, GENE_RETENTION).details["reason"] == "orientation_unestablished"
     # True greens, not lucky ones: the same numbers the upright run reports.
     assert status_of(results, PROTECTED_LAYERS) is Status.PASS
     assert status_of(results, DENSITY) is Status.PASS
@@ -2037,7 +2041,11 @@ def test_the_transposed_pair_fails_through_the_real_cli(tmp_path: Path, capsys):
     assert "FAIL  diff.orientation_plausible" in out
     assert "genes x cells" in out
     assert "adata.T" in out
-    assert diff_summary_line(failed=1, passed=4) in out
+    # One fail (the orientation), two warns (the retention pair, whose claims name an axis) and
+    # two true passes (density and protected_layers, invariant under a consistent transposition).
+    assert diff_summary_line(failed=1, warned=2, passed=2) in out
+    assert "WARN  diff.cell_retention" in out
+    assert "PASS  diff.density" in out
 
 
 def test_the_cli_json_envelope_carries_the_orientation_record(tmp_path: Path, capsys):
@@ -2063,12 +2071,12 @@ def test_the_cli_json_envelope_carries_the_orientation_record(tmp_path: Path, ca
 def test_a_user_can_pin_the_new_id_to_a_severity(tmp_path: Path, capsys):
     """The id is on the severity surface, like every other id, and this pins that it is.
 
-    Not an endorsement of using it. Turning *this* id down is not like turning another one down:
-    it hands back exactly the run this check was added to stop -- `0 failed`, exit 0, and
-    `diff.cell_retention 1.0000` measured over genes -- because the other five do not consult the
-    reading themselves (see the check's docstring, and the first open question of the stage
-    report). A team whose files really are stored the other way round wants `adata.T`, or its
-    axes named so the reading comes back `pass`, not this line in its contract.
+    Not an endorsement of using it, but since stage 5c it is no longer a way to get the old run
+    back. Turning *this* id down to `warn` drops the exit code to 0, and the two retention checks
+    go on warning that their numbers were measured over an axis nothing establishes -- they
+    consult the reading, not this check's reported status. A team whose files really are stored
+    the other way round wants `adata.T`, or its axes named so the reading comes back `pass`, not
+    this line in its contract.
     """
     values = counts()
     pre = write(transposed(cell_pre(values)), tmp_path / "pre.h5ad")
@@ -2080,32 +2088,57 @@ def test_a_user_can_pin_the_new_id_to_a_severity(tmp_path: Path, capsys):
     code, out, err = run_cli(["diff", str(pre), str(post), "--contract", str(contract)], capsys)
     assert code == 0, err
     assert "WARN  diff.orientation_plausible" in out
+    # Turned down, not turned off: the axis-dependent numbers still carry the caveat.
+    assert "WARN  diff.cell_retention" in out
+    assert "WARN  diff.gene_retention" in out
+
+
+class RaisingShape:
+    """A stand-in for a file whose `.shape` raises -- labels readable, shape not."""
+
+    def __init__(self, good: anndata.AnnData) -> None:
+        self.obs, self.var = good.obs, good.var
+        self.obs_names, self.var_names = good.obs_names, good.var_names
+
+    @property
+    def shape(self) -> Any:
+        raise RuntimeError("shape is unreadable")
 
 
 def test_a_raising_shape_is_a_record_too_and_not_an_escape():
     """`_side_reading` guards the reading; the evidence clause then reads `.shape`.
 
-    Before the fix round a file that raised *there* escaped the check entirely and the CLI exited
-    2 with no record for the id at all -- which is the one outcome the house rule forbids, since a
-    check that returns nothing reads as green to anything downstream.
+    Before the stage-5b fix round a file that raised *there* escaped the check entirely and the
+    CLI exited 2 with no record for the id at all -- which is the one outcome the house rule
+    forbids, since a check that returns nothing reads as green to anything downstream.
+
+    The pair here is `cryptic`, so the verdict is one that renders the evidence. Since stage 5c a
+    `pass` renders no clause at all and so never reaches `.shape`; the test below pins that, and
+    this one keeps the path that does reach it honest.
     """
-
-    class RaisingShape:
-        def __init__(self, good: anndata.AnnData) -> None:
-            self.obs, self.var = good.obs, good.var
-            self.obs_names, self.var_names = good.obs_names, good.var_names
-
-        @property
-        def shape(self) -> Any:
-            raise RuntimeError("shape is unreadable")
-
-    good = build(counts(4, 3))
-    result = check_orientation_plausible(RaisingShape(good), good, contract_for(BOUNDS))
+    result = check_orientation_plausible(RaisingShape(cryptic()), cryptic(), contract_for(BOUNDS))
 
     assert result.id == ORIENTATION
     assert result.status is Status.WARN
     assert result.details["reason"] == "internal_error"
     assert "shape is unreadable" in result.message
+
+
+def test_a_pass_never_reads_the_shape_it_would_only_have_printed():
+    """The shortened `pass` message drops the evidence clauses, and with them the `.shape` read.
+
+    A behaviour change worth pinning rather than discovering: a file whose labels read as cells x
+    genes but whose `.shape` raises used to come back `warn internal_error`, because the long
+    message rendered a shape it then labelled "not used as evidence". It now passes on the
+    evidence that was always the evidence. Still one record for the id, which is the rule.
+    """
+    good = build(counts(4, 3))
+    result = check_orientation_plausible(RaisingShape(good), good, contract_for(BOUNDS))
+
+    assert result.id == ORIENTATION
+    assert result.status is Status.PASS
+    assert result.details["reason"] == "both_cells_x_genes"
+    assert "not used as evidence" not in result.message
 
 
 def test_the_failure_message_claims_nothing_about_checks_that_did_not_run():
@@ -2121,3 +2154,344 @@ def test_the_failure_message_claims_nothing_about_checks_that_did_not_run():
     assert record(results, ORIENTATION).status is Status.FAIL
     assert "any verdict in this run about the cell axis is about the gene axis" in message
     assert "every other verdict" not in message
+
+
+# --- The three axis-dependent checks stand down when the axes are not established -------------
+#
+# Stage 5c. `diff.orientation_plausible` reports the precondition; these tests are about what the
+# other checks do with it. The rule is docs/plan.md's: a check that cannot measure what it claims
+# does not pass. No new id, no new severity, and -- the regression that matters most -- not one
+# character different on a pair that reads upright.
+
+
+def test_an_upright_pair_reports_word_for_word_what_it_reported_before():
+    """The five gated verdicts on an upright pair, pinned as literals.
+
+    Captured from the commit before this change and re-asserted here, because "the entitlement
+    gate costs an upright run nothing" is the one claim a reader of these records has to be able
+    to trust. Messages, not just statuses: a caveat appended to a `pass` would be just as much a
+    regression as a changed verdict, and a status-only assertion would not see it.
+    """
+    values = counts()
+    results = run_diff_checks(cell_pre(values), qc_filter(values, 200), contract_for(BOUNDS))
+
+    assert {result.id: (str(result.status), result.message) for result in gated(results)} == {
+        CELL_RETENTION: (
+            "pass",
+            "cell retention 0.6667 (200 of 300 pre.obs_names) is at or above "
+            "`diff.min_cell_retention` 0.5000",
+        ),
+        GENE_RETENTION: (
+            "pass",
+            "gene retention 1.0000 (2000 of 2000 pre.var_names) is at or above "
+            "`diff.min_gene_retention` 0.1000",
+        ),
+        DENSITY: (
+            "pass",
+            "density 0.2743 -> 0.2743 (+0.0000) over the 200 x 2000 intersection of retained ids, "
+            "within `diff.max_density_drop` 0.2000",
+        ),
+        PROTECTED_LAYERS: ("pass", "1 protected layer(s) unchanged in value: counts"),
+        COUNTS_CONSERVED: ("skipped", "`diff.obs_aggregated_by` is not declared in the contract"),
+    }
+    assert status_of(results, ORIENTATION) is Status.PASS
+
+
+def test_an_upright_pass_grows_no_new_details_keys():
+    """`--json` is a surface too, and a consumer diffing two runs would see a new key as a change.
+
+    The reason codes live on the warn record only. An upright pass carries exactly the keys it
+    carried before, which is asserted here by naming the one thing that must be absent.
+    """
+    values = counts()
+    results = run_diff_checks(cell_pre(values), pseudobulk(values), contract_for(AGG))
+
+    for check_id in (CELL_RETENTION, GENE_RETENTION, COUNTS_CONSERVED):
+        details = record(results, check_id).details
+        assert record(results, check_id).status is Status.PASS
+        assert "reason" not in details, check_id
+        assert "orientation_reason" not in details, check_id
+
+
+def test_an_upright_aggregation_reports_word_for_word_what_it_reported_before():
+    """The pseudobulk pair, whose post side reads from `var` alone -- the case most likely to
+    regress, since its `obs` holds donor ids that read as nothing at all. The gate asks for the
+    pair's *status*, not for a particular reason code, so this still passes, caveat-free."""
+    values = counts()
+    results = run_diff_checks(cell_pre(values), pseudobulk(values), contract_for(AGG))
+
+    assert record(results, ORIENTATION).details["post"]["reason"] == "var_is_genes_obs_unknown"
+    assert status_of(results, ORIENTATION) is Status.PASS
+    assert {result.id: (str(result.status), result.message) for result in gated(results)} == {
+        CELL_RETENTION: (
+            "pass",
+            "cell retention 1.0000 (10 of 10 levels of pre.obs['donor_id']) is at or above "
+            "`diff.min_cell_retention` 0.5000",
+        ),
+        GENE_RETENTION: (
+            "pass",
+            "gene retention 1.0000 (2000 of 2000 pre.var_names) is at or above "
+            "`diff.min_gene_retention` 0.1000",
+        ),
+        COUNTS_CONSERVED: (
+            "pass",
+            "counts conserved in 1 protected layer(s) across the declared aggregation (300 of 300 "
+            "pre cell(s) summed into 10 group(s) by 'donor_id' over 2000 shared gene(s)): each "
+            "group's cells sum to its own row, gene by gene, to within 1e-09 relative",
+        ),
+        DENSITY: (
+            "warn",
+            "density 0.2743 -> 1.0000 (+0.7256) over each file's own shape (aggregation "
+            "declared): a rise of 0.7256 is past `diff.max_density_drop` 0.2000, which is a "
+            "one-sided bound -- expected of an aggregating sum, suspicious of anything else",
+        ),
+        PROTECTED_LAYERS: (
+            "skipped",
+            "no cell is shared between the two files, as the declared aggregation implies, so "
+            "layer 'counts' holds no pair of values to compare",
+        ),
+    }
+
+
+def unreadable_pseudobulk(values: np.ndarray) -> tuple[anndata.AnnData, anndata.AnnData]:
+    """A correct aggregation whose axes name nothing: `r0 ... / c0 ...` on both sides.
+
+    The donor column is still there, so every gated check runs and `counts_conserved` reaches the
+    `pass` it is entitled to on the numbers -- which is exactly the record this stage is about.
+    """
+    names = sorted({donor_of(i) for i in range(values.shape[0])})
+    genes = [f"c{j}" for j in range(values.shape[1])]
+    rows = pseudobulk_values(values)
+    pre = build(
+        values,
+        obs_names=[f"r{i}" for i in range(values.shape[0])],
+        var_names=genes,
+        donors=[donor_of(i) for i in range(values.shape[0])],
+        layers={"counts": values},
+    )
+    post = build(rows, obs_names=names, var_names=genes, layers={"counts": rows})
+    return pre, post
+
+
+def test_an_unestablished_pair_warns_the_same_three_as_a_transposed_one():
+    """Not being able to read the axes is not better news than reading them backwards.
+
+    One reason code covers both causes, because the consumer's question is the same either way:
+    is this number about the axis it says? `details['orientation_reason']` says which cause.
+    """
+    pre, post = unreadable_pseudobulk(counts())
+    results = run_diff_checks(pre, post, contract_for(AGG))
+
+    assert status_of(results, ORIENTATION) is Status.WARN
+    assert record(results, ORIENTATION).details["reason"] == "both_unestablished"
+    for check_id in (CELL_RETENTION, GENE_RETENTION, COUNTS_CONSERVED):
+        entry = record(results, check_id)
+        assert entry.status is Status.WARN, check_id
+        assert entry.details["reason"] == "orientation_unestablished", check_id
+        assert entry.details["orientation_reason"] == "both_unestablished", check_id
+        assert "could not be established" in entry.message, check_id
+    # The measurement itself is untouched: the numbers are the ones the readable pair reports.
+    assert record(results, COUNTS_CONSERVED).details["n_cells_counted"] == N_OBS
+    assert record(results, COUNTS_CONSERVED).details["layers"][0]["n_genes_with_changed_sum"] == 0
+    assert record(results, CELL_RETENTION).details["retention"] == 1.0
+
+
+def test_each_axis_dependent_check_warns_on_its_own_as_well_as_in_the_runner():
+    """The run passes one reading down to the three; called alone, each reads its own.
+
+    A record must not depend on who called it -- `scguard.checks.diff` is importable, and a
+    consumer calling one check directly gets the same verdict the CLI prints.
+    """
+    pre, post = unreadable_pseudobulk(counts())
+    contract = contract_for(AGG)
+    alone = [
+        check_cell_retention(pre, post, contract),
+        check_gene_retention(pre, post, contract),
+        check_counts_conserved(pre, post, contract),
+    ]
+    in_runner = run_diff_checks(pre, post, contract)
+
+    assert all(result.status is Status.WARN for result in alone)
+    for result in alone:
+        assert result == record(in_runner, result.id)
+
+
+def test_the_orientation_is_read_once_for_the_whole_run(monkeypatch):
+    """Two files, two readings, however many checks consult them.
+
+    Three checks asking the heuristic themselves would be three chances to disagree -- the same
+    bug class this package exists to catch -- and would pay for the reading on a run where every
+    gated check is skipped. The runner reads it once and hands it down.
+    """
+    calls: list[int] = []
+    real = integrity.read_orientation
+
+    def counted(adata: Any) -> integrity.OrientationReading:
+        calls.append(1)
+        return real(adata)
+
+    monkeypatch.setattr(integrity, "read_orientation", counted)
+    values = counts()
+    run_diff_checks(cell_pre(values), pseudobulk(values), contract_for(AGG))
+
+    assert sum(calls) == 2
+
+
+def test_a_skipped_run_reads_no_more_than_the_one_check_that_reports(monkeypatch):
+    """With no `diff:` section only the orientation check reports, and the run still reads once.
+
+    Two readings, not six: the one check that does report is entitled to them, and the five that
+    did not run cost nothing. The old shape -- each check reading for itself -- would have paid
+    six times over for a report with five `skipped` lines in it.
+    """
+    calls: list[int] = []
+    real = integrity.read_orientation
+
+    def counted(adata: Any) -> integrity.OrientationReading:
+        calls.append(1)
+        return real(adata)
+
+    monkeypatch.setattr(integrity, "read_orientation", counted)
+    values = counts()
+    results = run_diff_checks(cell_pre(values), qc_filter(values, 100), contract_for(None))
+
+    assert all(result.status is Status.SKIPPED for result in gated(results))
+    assert sum(calls) == 2
+
+
+def test_the_two_invariant_checks_reach_the_same_verdict_either_way_round():
+    """Why `density` and `protected_layers` do not warn, measured rather than asserted.
+
+    Both compare the same entries whichever way the pair is stored: density is non-zeros over
+    cells x genes, and the layer comparison reduces *both* margins -- row sums and column sums --
+    plus the non-zero count and the extremes, so a transposition trades the two margin vectors
+    and changes nothing about the set it compares. Neither claim names an axis, so neither has
+    anything to stand down from.
+
+    The *numbers* do not stay put, which is why this is not named for them: the per-margin counts
+    trade places, and that trade is asserted below as the symmetry it is. The verdict and the
+    message are what hold still. What keeps the both-margins property honest is the pre-existing
+    `test_a_rearrangement_that_moves_a_gene_total_is_caught`, which fails if the column-sum
+    comparison is ever dropped; this test would not, and does not claim to.
+    """
+    values = counts()
+    upright = run_diff_checks(cell_pre(values), qc_filter(values, 100), contract_for(BOUNDS))
+    flipped = run_diff_checks(
+        transposed(cell_pre(values)), transposed(qc_filter(values, 100)), contract_for(BOUNDS)
+    )
+
+    for check_id in (DENSITY, PROTECTED_LAYERS):
+        assert record(upright, check_id).status is record(flipped, check_id).status
+    for key in ("density_pre", "density_post", "density_change"):
+        assert record(upright, DENSITY).details[key] == pytest.approx(
+            record(flipped, DENSITY).details[key], abs=1e-12
+        )
+    assert record(upright, PROTECTED_LAYERS).message == record(flipped, PROTECTED_LAYERS).message
+    up, flip = (record(results, PROTECTED_LAYERS).details["layers"][0] for results in (upright, flipped))
+    assert up["n_rows_compared"] == flip["n_columns_compared"]
+    assert up["n_columns_compared"] == flip["n_rows_compared"]
+
+
+def test_a_damaged_layer_is_caught_either_way_round():
+    """The other half of the invariance claim: not just the same verdict, the same sensitivity.
+
+    A pass that only held because the damage happened to be invisible from the transposed side
+    would be a false green, and warning would have been the right answer after all. `log1p` is
+    the headline destruction; it is caught both ways because the comparison reduces both margins.
+    """
+    values = counts()
+    damaged = np.log1p(values).astype(np.float32)
+    donors = [donor_of(i) for i in range(N_OBS)]
+    pre = cell_pre(values)
+    post = build(values, donors=donors, layers={"counts": damaged})
+
+    upright = check_protected_layers(pre, post, contract_for(BOUNDS))
+    flipped = check_protected_layers(transposed(pre), transposed(post), contract_for(BOUNDS))
+
+    assert upright.status is Status.FAIL
+    assert flipped.status is Status.FAIL
+    assert flipped.details["layers"][0]["reason"] == upright.details["layers"][0]["reason"]
+
+
+def test_an_axis_dependent_warn_can_still_be_silenced_by_id(tmp_path: Path, capsys):
+    """The `severity:` surface is unchanged: the new warns answer to the ids they were added to.
+
+    A team that has decided its own axes are fine, and does not want the caveat, has a line for
+    it -- and it is their decision, written down in their contract, which is the whole point of
+    that surface. Pinning the orientation check itself does not reach these (see above).
+    """
+    values = counts()
+    pre = write(transposed(cell_pre(values)), tmp_path / "pre.h5ad")
+    post = write(transposed(qc_filter(values, 100)), tmp_path / "post.h5ad")
+    contract = tmp_path / "contract.yaml"
+    body = {
+        "version": 1,
+        "diff": dict(BOUNDS),
+        "severity": {CELL_RETENTION: "skip", GENE_RETENTION: "fail", ORIENTATION: "warn"},
+    }
+    contract.write_text(yaml.safe_dump(body, sort_keys=True), "utf-8")
+
+    code, out, err = run_cli(["diff", str(pre), str(post), "--contract", str(contract)], capsys)
+
+    assert code == 1, err
+    assert "SKIP  diff.cell_retention" in out
+    assert "FAIL  diff.gene_retention" in out
+    assert "WARN  diff.orientation_plausible" in out
+
+
+def test_a_pinned_fail_now_bites_on_a_pair_that_only_reads_unestablished(tmp_path: Path, capsys):
+    """The one exit-code change on the severity surface, pinned so it is not a surprise.
+
+    `severity: {diff.gene_retention: fail}` used to promote nothing on an unreadable pair, because
+    that check passed. It now warns, and a pinned `fail` promotes a warn -- so a contract that
+    already carried that line exits 1 where it exited 0. That is the point of pinning `fail`, but
+    it is a behaviour change on a compatibility surface and belongs in a test, not a surprise.
+    """
+    pre_obj, post_obj = unreadable_pseudobulk(counts())
+    pre = write(pre_obj, tmp_path / "pre.h5ad")
+    post = write(post_obj, tmp_path / "post.h5ad")
+    contract = tmp_path / "contract.yaml"
+    body = {"version": 1, "diff": dict(AGG), "severity": {GENE_RETENTION: "fail"}}
+    contract.write_text(yaml.safe_dump(body, sort_keys=True), "utf-8")
+
+    code, out, err = run_cli(["diff", str(pre), str(post), "--contract", str(contract)], capsys)
+
+    assert code == 1, err
+    assert "FAIL  diff.gene_retention" in out
+    assert "WARN  diff.orientation_plausible" in out
+
+
+def test_a_run_whose_pair_reading_raises_still_reports_every_id(monkeypatch):
+    """The reading moved out of `check_orientation_plausible`'s `try` and into the runner.
+
+    `_side_reading` already swallows a raising index, so this is the residue: whatever is left
+    must still not take the whole run down, because a run that raises reports no record for any
+    id, and nothing downstream reads an absent record as anything but fine.
+    """
+    from scguard.checks import diff as diff_module
+
+    def boom(pre: Any, post: Any) -> Any:
+        raise RuntimeError("pairing is unreadable")
+
+    monkeypatch.setattr(diff_module, "_read_pair_orientation", boom)
+    values = counts()
+    results = run_diff_checks(cell_pre(values), pseudobulk(values), contract_for(AGG))
+
+    assert {result.id for result in results} == set(DIFF_CHECK_IDS)
+    assert record(results, ORIENTATION).status is Status.WARN
+    assert record(results, CELL_RETENTION).status is Status.WARN
+    assert record(results, CELL_RETENTION).details["reason"] == "orientation_unestablished"
+    assert "pairing is unreadable" in record(results, ORIENTATION).message
+
+
+def test_the_pass_message_stays_short_and_leaves_the_evidence_to_the_json():
+    """The `pass` used to run to some 400 characters of per-axis evidence in a summary line that
+    has one line per check. The evidence is `details`' job; the message says what was concluded."""
+    values = counts()
+    result = check_orientation_plausible(cell_pre(values), qc_filter(values, 100), contract_for(BOUNDS))
+
+    assert result.status is Status.PASS
+    assert len(result.message) < 160
+    assert "`cell_`" not in result.message
+    assert result.details["pre"]["obs_reading"] == "cells"
+    assert result.details["post"]["var_reading"] == "genes"
